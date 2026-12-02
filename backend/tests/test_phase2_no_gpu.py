@@ -111,7 +111,8 @@ def test_existing_allowlist_files_are_on_the_allowlist():
     """The Phase 3 modules that exist are all allowlisted — and
     none of them imports torch at module top level (lazy only), so
     the backend still boots with no torch installed. Gate 1 created
-    the first three; Gate 4 creates video_encoder.py."""
+    the first three; Gate 4 creates video_encoder.py; Gate 5
+    creates local_image.py."""
     existing = [
         BACKEND_DIR / "utils" / name
         for name in PHASE3_GPU_ALLOWLIST
@@ -122,6 +123,7 @@ def test_existing_allowlist_files_are_on_the_allowlist():
         "gpu_scheduler.py",
         "model_registry.py",
         "video_encoder.py",
+        "local_image.py",
     }
     for path in existing:
         # A top-level import starts at column 0; the Gate 1 modules
