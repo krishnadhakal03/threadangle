@@ -34,7 +34,7 @@ def test_runway_api():
         print("   Set it in your .env file or system environment")
         return False
     
-    print(f"✓ API Key loaded (first 10 chars): {api_key[:10]}***")
+    print(f"✓ API Key loaded")
     
     api_url = os.getenv("RUNWAYML_API_URL", "https://api.dev.runwayml.com/v1/text_to_video")
     print(f"✓ Using endpoint: {api_url}")

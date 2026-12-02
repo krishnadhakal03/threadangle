@@ -85,7 +85,7 @@ def exchange_instagram_code_for_token(code: str) -> Dict:
             'code': code,
         },
     )
-    print(f"[IG] Short-lived token status: {r.status_code} body: {r.text[:300]}")
+    print(f"[IG] Short-lived token status: {r.status_code}")
     if r.status_code != 200:
         err = r.json().get('error', {})
         if 'redirect_uri' in err.get('message', '').lower():
@@ -107,7 +107,7 @@ def exchange_instagram_code_for_token(code: str) -> Dict:
             'fb_exchange_token': short_token,
         },
     )
-    print(f"[IG] Long-lived token status: {r2.status_code} body: {r2.text[:300]}")
+    print(f"[IG] Long-lived token status: {r2.status_code}")
     if r2.status_code != 200:
         raise Exception(f"Long-lived token exchange failed: {r2.text}")
 

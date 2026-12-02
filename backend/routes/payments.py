@@ -126,13 +126,14 @@ async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
         print("❌ CRITICAL: STRIPE_WEBHOOK_SECRET not found in environment variables")
         raise HTTPException(status_code=500, detail="Webhook secret not configured")
 
-    print(f"🔑 Using webhook secret: {webhook_secret[:15]}...")
+    # Webhook secret is used only for signature verification below; it must
+    # never be printed (not even a prefix) — a prefix in logs narrows a
+    # brute-force search and has no debugging value.
 
     try:
         event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
         print(f"✅ Webhook signature verified successfully")
         print(f"📋 Event type: {event['type']}")
-        print(f"🆔 Event ID: {event['id']}")
         print(f"   Created: {event['created']} | Livemode: {event['livemode']}")
     except ValueError as e:
         print(f"❌ Invalid payload: {str(e)}")
