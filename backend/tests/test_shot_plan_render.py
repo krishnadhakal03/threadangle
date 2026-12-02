@@ -435,9 +435,14 @@ def test_worker_rejects_unapproved_plan_without_tts_or_slot(
 
 
 def test_worker_fails_visibly_on_approved_hero_scene(scratch_db, tmp_path):
-    """An approved RUNWAY hero scene cannot render in Phase 2: the
-    worker fails VISIBLY, naming the hero scene — no silent
-    downgrade to stock, no TTS burned, slot never acquired."""
+    """Phase 3, Gate 2: a RUNWAY hero scene whose per-scene
+    ``approved`` flag is NOT set cannot render — the worker fails
+    VISIBLY, naming the hero scene — no silent downgrade to stock,
+    no TTS burned, no Runway call, slot never acquired. (Phase 2
+    failed every hero scene; Gate 2 generates approved heroes and
+    keeps this failure for unapproved ones. The seed below leaves
+    ``approved`` at its False default, as a plan that was never
+    approved scene-by-scene would.)"""
     _, session_factory, owner_id = scratch_db
     clip = _make_clip(tmp_path / "fixture-clip.mp4", duration=6.0)
     audio = _make_audio(tmp_path / "fixture-audio.mp3", duration=6.0)

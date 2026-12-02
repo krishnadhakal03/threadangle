@@ -19,7 +19,7 @@ using the EXISTING pieces only:
 * assembly — the existing ``assemble_video`` (ffmpeg fast path,
   moviepy fallback);
 * costs — ``record_costs()`` (ElevenLabs actuals from the delivered
-  provider; Runway actuals 0 — see the hero rule below).
+  provider; Runway actuals from the hero generation, Gate 2).
 
 Order of checks (the Phase 1 slot-before-TTS rule, applied here):
 plan status must be ``approved`` (or ``rendering`` — the endpoint
@@ -27,16 +27,24 @@ already moved it there) BEFORE the render slot is acquired; the
 render slot is acquired BEFORE any TTS; the slot is released in a
 ``finally`` on every path.
 
-Hero rule (Phase 2 limitation, explicit): an approved RUNWAY hero
-scene CANNOT render in Phase 2 — the Runway clip path is the disabled
-preview path (no stitching exists; its repair is a 2–3d Phase 3+
-decision, out of scope). If a plan contains an approved hero scene
-(``asset_source == "runway"``), the worker fails the render VISIBLY
-(plan → ``failed``, Generation → ``failed``) with a reason naming
-the hero scene — no silent downgrade to stock, no silent
-substitution. The same visible failure applies to any scene that is
-not ``matched`` / ``fallback-approved`` at render time (defense in
-depth behind the endpoint's approval gate).
+Hero rule (Phase 3, Gate 2 — the Runway hero repair): an approved
+RUNWAY hero scene now RENDERS by generation. For each scene with
+``asset_source == "runway"`` AND ``approved`` (the per-scene flag
+the plan approve endpoint sets), the worker calls the Runway client
+before any TTS — text-to-video from the scene's visual description
+(``fetch_runwayml_clip``, the existing wrapper), or image-to-video
+from the scene's plate when ``asset_ref`` names an existing local
+image — polls + downloads to
+``backend/generated_videos/<run_id>/hero_<idx>.mp4`` (gitignored),
+records the clip in ``job_events``, sets ``ScenePlan.clip_path`` to
+the downloaded file with ``use_runway=False``, and assembles it as
+a normal scene. If generation fails (quota, timeout, API error, no
+API key): the render fails VISIBLY naming the hero scene — no
+silent downgrade to stock, no silent substitution. An UNAPPROVED
+hero scene still fails visibly, as in Phase 2. The same visible
+failure applies to any scene that is not ``matched`` /
+``fallback-approved`` at render time (defense in depth behind the
+endpoint's approval gate).
 
 Failure recording: ``ShotPlan`` has no ``error_message`` column (no
 schema change in Gate 6), so a failure's clear reason lives on
@@ -61,14 +69,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
+import requests
 from fastapi import HTTPException
 from sqlalchemy import select
 
 from database import AsyncSessionLocal
 from models import Generation, ShotPlan, ShotScene
 from routes.voice_gen import VoiceGenRequest, generate_voice
+from utils.ai_video import fetch_runwayml_clip
+from utils.asset_router import record_hero_clip_event
 from utils.batch_queue import (
     batch_is_cancelled,
     refresh_batch_progress,
@@ -86,6 +98,7 @@ from utils.render_guard import (
     release_render_slot,
     run_with_render_timeout,
 )
+from utils.runwayml_client import RunwayMLClient
 from utils.video_pipeline import (
     ScenePlan,
     _ffprobe_duration,
@@ -117,6 +130,142 @@ async def _check_not_cancelled(db, batch_id: str | None) -> None:
     """
     if batch_id and await batch_is_cancelled(db, batch_id):
         raise _RenderCancelled("cancelled")
+
+
+# ── Runway hero generation (Phase 3, Gate 2) ─────────────────────────────
+
+def _hero_model_name(scene) -> str:
+    """Runway model for a hero scene: ``runway:<model>`` in asset_ref,
+    else the configured default (gen4.5)."""
+    ref = (getattr(scene, "asset_ref", None) or "").strip()
+    if ref.startswith("runway:"):
+        model = ref.split(":", 1)[1].strip()
+        if model:
+            return model
+    return os.getenv("RUNWAYML_MODEL", "gen4.5")
+
+
+def _hero_duration_bucket(duration_s: float) -> int:
+    """Runway bills 5s or 10s clips; assembly trims (or loops) the
+    clip to the scene length, so a bucketed clip always covers the
+    scene."""
+    return 5 if float(duration_s or 0.0) <= 6.0 else 10
+
+
+def _hero_plate_image(scene):
+    """The scene's plate for image-to-video, when one exists: a local
+    image file named by asset_ref. Anything else — a ``runway:<model>``
+    ref, a URL — means text-to-video. Returns a Path or None."""
+    ref = (getattr(scene, "asset_ref", None) or "").strip()
+    if not ref or ref.startswith(("http://", "https://", "runway:")):
+        return None
+    path = Path(ref)
+    if path.is_file() and path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+        return path
+    return None
+
+
+def _generate_hero_clip(scene, run_id: str) -> tuple[str, float, str]:
+    """Generate one approved hero scene's clip via Runway (sync — the
+    caller runs it in a thread).
+
+    Text-to-video from the scene's visual description (via
+    ``fetch_runwayml_clip``, the existing wrapper — it polls and
+    moves the clip to the target path); image-to-video from the
+    scene's plate when one exists (``RunwayMLClient.image_to_video``
+    + a download of the returned URL). Returns ``(clip_path,
+    credits_actual, model)``; credits come from
+    ``RunwayMLClient._calculate_credits`` on the generated duration.
+    Raises on ANY failure (quota, timeout, API error, no API key,
+    unreadable clip) — the caller turns it into a visible render
+    failure naming the scene. No silent downgrade, ever.
+    """
+    backend_dir = Path(__file__).resolve().parents[1]
+    out_dir = backend_dir / "generated_videos" / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"hero_{int(scene.idx)}.mp4"
+    duration_s = max(1.2, float(scene.end_s) - float(scene.start_s))
+    bucket = _hero_duration_bucket(duration_s)
+    model = _hero_model_name(scene)
+    prompt = (
+        (getattr(scene, "visual_description", None) or "").strip()
+        or (getattr(scene, "narration_text", None) or "").strip()
+        or "cinematic video"
+    )
+    plate = _hero_plate_image(scene)
+    if plate is not None:
+        from PIL import Image
+
+        client = RunwayMLClient(model=model)
+        result = asyncio.run(
+            client.image_to_video(
+                Image.open(plate), prompt, duration=bucket, model=model
+            )
+        )
+        video_url = (result or {}).get("video_url")
+        if not video_url:
+            raise RuntimeError(
+                f"Runway image-to-video for scene {scene.idx} returned "
+                f"no video URL: {result}"
+            )
+        resp = requests.get(video_url, timeout=120)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                "Runway hero clip download failed for scene "
+                f"{scene.idx}: HTTP {resp.status_code}"
+            )
+        out_path.write_bytes(resp.content)
+        credits = float(
+            (result or {}).get("credits_used")
+            or client._calculate_credits(
+                duration=bucket, model=model, method="image_to_video"
+            )
+        )
+    else:
+        fetch_runwayml_clip(
+            prompt,
+            out_path,
+            num_frames=int(bucket * 12),
+            seed=None,
+            motion="cinematic",
+            model=model,
+        )
+        credits = float(
+            RunwayMLClient(model=model)._calculate_credits(
+                duration=bucket, model=model, method="text_to_video"
+            )
+        )
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Runway hero generation for scene {scene.idx} produced no file"
+        )
+    if _ffprobe_duration(str(out_path)) <= 0:
+        raise RuntimeError(
+            f"Runway hero clip for scene {scene.idx} is not a readable "
+            f"video: {out_path}"
+        )
+    return str(out_path), round(credits, 2), model
+
+
+async def _record_hero_clip(factory, batch_id, plan_id, scene_idx, clip_path, credits) -> None:
+    """Record a downloaded hero clip in ``job_events`` (audit trail:
+    which file came from Runway, and what it cost). Never raises —
+    a lost audit row must not fail the render."""
+    try:
+        async with factory() as db:
+            await record_hero_clip_event(
+                db,
+                job_id=batch_id or plan_id,
+                scene_idx=int(scene_idx),
+                clip_path=str(clip_path),
+                credits=float(credits or 0.0),
+            )
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 — audit must not fail render
+        print(
+            f"[SHOTPLAN_RENDER] hero-clip audit event failed for "
+            f"scene {scene_idx}: {exc}"
+        )
 
 
 async def _fail(
@@ -256,21 +405,27 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
 
-    # 2. Hero rule: a Runway hero scene cannot render in Phase 2.
-    # Fail VISIBLY, naming the scene — never downgrade to stock.
+    # 2. Hero rule (Phase 3, Gate 2): a Runway hero scene renders by
+    # GENERATION — but only when the scene itself is approved
+    # (``ShotScene.approved``, set by the plan approve endpoint for
+    # every scene). An unapproved hero scene still fails VISIBLY,
+    # naming the scene — never a silent downgrade to stock.
     hero_scenes = [
         s for s in scenes if (s.asset_source or "") == "runway"
     ]
-    if hero_scenes:
+    unapproved_heroes = [s for s in hero_scenes if not bool(s.approved)]
+    if unapproved_heroes:
         hero_list = ", ".join(
-            f"scene {s.idx} (asset_source=runway)" for s in hero_scenes
+            f"scene {s.idx} (asset_source=runway, approved=False)"
+            for s in unapproved_heroes
         )
         error = (
-            "Shot plan contains approved Runway hero scene(s) that "
-            "cannot render in Phase 2 (the Runway clip path is the "
-            "disabled preview path — no clip stitching exists; repair "
-            f"is a Phase 3+ decision): {hero_list}. Remove the hero "
-            "scene or replace it with a stock / motion-plate asset."
+            "Runway hero scene(s) not approved for generation: "
+            f"{hero_list}. A hero scene renders only after it is "
+            "approved (the plan approve endpoint marks every scene "
+            "approved) — the render will not substitute a stock clip. "
+            "Approve the hero scene or replace it with a stock / "
+            "motion-plate asset."
         )
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
@@ -335,6 +490,43 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         async with factory() as db:
             await _check_not_cancelled(db, batch_id)
 
+        # ── Hero generation (Phase 3, Gate 2) ───────────────────
+        # Approved Runway hero scenes generate BEFORE any TTS, so a
+        # Runway failure burns no voice spend. Each clip downloads
+        # to backend/generated_videos/<run_id>/hero_<idx>.mp4 and is
+        # recorded in job_events; any failure raises and fails the
+        # render VISIBLY naming the scene (the except below) — no
+        # silent downgrade to stock, no silent substitution.
+        hero_clips: dict[int, str] = {}
+        hero_credits: dict[int, float] = {}
+        for hero in hero_scenes:
+            async with factory() as db:
+                await _check_not_cancelled(db, batch_id)
+            try:
+                clip_path, credits, _model = await asyncio.to_thread(
+                    _generate_hero_clip, hero, run_id
+                )
+            except Exception as exc:  # noqa: BLE001 — wrapped, then visible
+                raise RuntimeError(
+                    "Runway hero generation failed for scene "
+                    f"{hero.idx} (asset_source=runway, "
+                    f"model={_hero_model_name(hero)}): {exc}"
+                ) from exc
+            hero_clips[int(hero.idx)] = clip_path
+            hero_credits[int(hero.idx)] = credits
+            await _record_hero_clip(
+                factory, batch_id, plan_id, hero.idx, clip_path, credits
+            )
+            print(
+                f"[SHOTPLAN_RENDER] {plan_id} hero scene {hero.idx} "
+                f"clip {clip_path} ({credits} credits)"
+            )
+        if hero_scenes:
+            # A cancel that landed during a (slow) hero poll stops
+            # the render here, before any TTS.
+            async with factory() as db:
+                await _check_not_cancelled(db, batch_id)
+
         # ── TTS (production chain) ────────────────────────────────
         script_text = strip_script_labels(
             " ".join(
@@ -395,6 +587,19 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     builder, scene_plan, run_id
                 )
                 scene_plan.clip_path = str(clip_path)
+            elif source == "runway":
+                # Gate 2: the clip was generated (and downloaded)
+                # before TTS; stitch it as a normal scene clip.
+                # use_runway=False — it is a local file now, and the
+                # stock fetcher must never re-search it.
+                clip = hero_clips.get(int(s.idx))
+                if clip is None:
+                    raise RuntimeError(
+                        f"Runway hero clip for scene {s.idx} was not "
+                        "generated — the render cannot substitute stock"
+                    )
+                scene_plan.clip_path = clip
+                scene_plan.use_runway = False
             elif source == "stock":
                 ref = (s.asset_ref or "").strip()
                 if ref and not ref.startswith(("http://", "https://")):
@@ -471,7 +676,9 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             plan.status = "done"
             # Costs (mirror _generate_one): ElevenLabs bills ONLY
             # when the delivered voice actually came from ElevenLabs;
-            # Runway actuals are 0 — no hero scene can reach here.
+            # Runway actuals are the credits the hero generation
+            # really burned (Gate 2 — _calculate_credits on the
+            # generated duration); 0 when the plan has no hero scene.
             el_chars = elevenlabs_chars_for(
                 text=script_text, actual_provider=tts_provider
             )
@@ -489,6 +696,10 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             runway_planned = round(
                 sum(float(s.credits_cost or 0.0) for s in scenes), 2
             )
+            # Gate 2: a retried render upserts this same row
+            # (record_costs keys on generation+provider+resource) —
+            # never double-records.
+            runway_actual = round(sum(hero_credits.values()), 2)
             await record_costs(
                 db,
                 generation=generation,
@@ -499,8 +710,8 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 ),
                 credits_planned=runway_planned,
                 cost_usd_planned=runway_cost_usd(runway_planned),
-                credits_actual=0.0,
-                cost_usd_actual=0.0,
+                credits_actual=runway_actual,
+                cost_usd_actual=runway_cost_usd(runway_actual),
             )
             await record_job_event(
                 db,
