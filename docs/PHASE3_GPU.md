@@ -46,7 +46,11 @@ there is "available: False with a reason", never an exception.
 2. **Gate 4 — NVENC encode**: `h264_nvenc` where present, libx264
    where not; ffprobe validation before a video is marked complete.
 3. **Gate 5 — SDXL images**: local images between stock and the
-   motion-plate fallback; seeded, reproducible.
+   motion-plate fallback; seeded, reproducible. LANDED Dec 2,
+   2026 (this VM; GPU behaviour laptop-only) — diffusers direct,
+   see §SDXL-decision above. Router order now stock →
+   local-image → motion-plate → cloud-hero; the cap counts
+   motion-plate scenes only.
 4. **Gate 6 — Real-ESRGAN** (conditional): only if it wins ≥ 2 of 3
    on the phone side-by-side bar vs ffmpeg lanczos.
 5. **Gate 7 — Kokoro TTS** (conditional): only if it ties/beats Edge
@@ -267,6 +271,87 @@ in the Gate 9 report. If `int8` wins, the `float16` default in
 (same fixture, CPU `base` vs GPU `small`: word count/order
 identical, per-word starts within 0.15 s) — the VM parity test
 mocks the small side because the `small` weights are absent here.
+
+## Gate 5 micro-benchmark — procedure for Gate 9 (LAPTOP-ONLY)
+
+Pass bars (plan §6): **< 90 s/image, VRAM < 6 GB** (1 prompt,
+1024×1024, 20 steps). Nothing below was measured on this VM (no
+CUDA, no diffusers, no model file); run it verbatim on the laptop
+and record the numbers in the Gate 9 benchmark report.
+
+**Prompt + seed (exact — Gate 9 repeats these):**
+
+- Prompt: `a fit older adult standing up from a chair in a bright
+  living room, natural light, photorealistic, full body`
+- Negative prompt: the wrapper default (`blurry, low quality,
+  distorted, deformed, watermark, text, logo, extra fingers, bad
+  anatomy`) — pass none, so the default is what is measured.
+- Seed: `20261202` (explicit, so the run is repeatable);
+  `scene_idx=0`, `run_id='bench-sdxl'`.
+- Expected output:
+  `backend\generated_videos\bench-sdxl\sdxl_0_20261202.png`
+  (1024×1024 PNG).
+
+**Prerequisite (do first, record the result):** the M3 model file
+is present — `C:\AI\models\sdxl\sd_xl_base_1.0.safetensors`
+(6.94 GB, allowlist file only). If it is absent, the wrapper
+refuses naming the approved download command; that refusal is
+itself the first thing to verify (run the command below with the
+file moved aside, confirm the refusal names
+`huggingface-cli download stabilityai/stable-diffusion-xl-base-1.0
+sd_xl_base_1.0.safetensors`, then restore the file).
+
+**Generate + time (GPU venv, repo root `backend/`):**
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.local_image import generate_image; t=time.time(); p=generate_image('a fit older adult standing up from a chair in a bright living room, natural light, photorealistic, full body', scene_idx=0, seed=20261202, run_id='bench-sdxl'); print(f'gen_s={time.time()-t:.1f} path={p}')"
+```
+
+(Time the `generate_image` call — the first run includes the
+pipeline load; run it twice and record BOTH times, using the
+second (warm) run against the < 90 s bar. Record the log lines
+too: whether the fp8 UNet cast succeeded and whether CPU offload
+was enabled — both are in the `[LOCAL_IMAGE]` log.)
+
+**VRAM:** in a second PowerShell window during the run, sample
+every 2 s (`nvidia-smi --query-gpu=memory.used --format=csv,noheader`)
+and record the peak; or use the Gate 9 `sample_vram.py` harness
+when it lands. SDXL runs alone here (no other model resident).
+The peak must be < 6 GB.
+
+**Determinism check (laptop acceptance item, same machine):**
+run the exact command above a second time into a different
+`run_id` (`bench-sdxl-2`), then compare file hashes:
+
+```powershell
+(Get-FileHash generated_videos\bench-sdxl\sdxl_0_20261202.png).Hash
+(Get-FileHash generated_videos\bench-sdxl-2\sdxl_0_20261202.png).Hash
+```
+
+Identical hashes = pass (same prompt + same seed → identical file
+on the same machine). Different hashes are NOT a VM-test failure
+— record them with the GPU/driver/diffusers versions; determinism
+is same-machine only and GPU kernels are not guaranteed
+bit-identical across runs. If the hashes differ, note it in the
+Gate 9 report and do NOT present the seed as a bit-exact guarantee.
+
+**Also verify through the real code paths (same laptop session):**
+1. Route a live (non-dry-run) plan with a stock-miss scene and
+   confirm the scene routes to `local-image` with `asset_status`
+   `matched`, `asset_ref` the PNG path, and a `job_events` row
+   (`stage=asset-router`, `status=local-image`) naming the seed.
+2. Render a shot plan containing that scene end-to-end and confirm
+   the plan is `done`, the output is 1080×1920 with audio, and a
+   second `job_events` row records the plate at render time.
+3. Confirm the cap rule live: a plan with 2 motion-plate scenes +
+   2 local-image scenes shows NO cap warning.
+
+**If the pass bar fails:** record the numbers (gen time, peak
+VRAM, which step was slow — load vs denoise) — a miss does not
+silently widen the bar. Options then are fewer steps (15), a
+smaller size, or dropping the fp8 cast; the Gate 9 report decides
+with the numbers.
 
 ## Unverified (laptop-only)
 
