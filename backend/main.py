@@ -37,6 +37,7 @@ from routes.viral_video import router as viral_video_router
 from routes.advanced_video import router as advanced_video_router
 from routes.voice_gen import router as voice_gen_router
 from routes.batch_generation import router as batch_router
+from routes.jobs import router as jobs_router
 from routes.analytics import router as analytics_router
 from routes.ab_testing import router as ab_testing_router
 
@@ -123,6 +124,7 @@ app.include_router(viral_video_router)
 app.include_router(advanced_video_router)
 app.include_router(voice_gen_router)
 app.include_router(batch_router)
+app.include_router(jobs_router)
 app.include_router(analytics_router)
 app.include_router(ab_testing_router)
 
@@ -154,29 +156,72 @@ async def run_migrations():
 
     run_migrations_for_url(DATABASE_URL)
 
-@app.on_event("startup")
-async def startup():
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+ORPHANED_ERROR_MESSAGE = "Orphaned: server restarted during generation. Please re-submit."
 
-    # Recovery: mark any orphaned 'processing' video rows as 'failed'.
-    # These happen when the server restarts while a background generation task is running.
+
+async def recover_orphaned_jobs() -> dict:
+    """Mark jobs orphaned by a restart as failed — honestly, never resumed.
+
+    Gate 4 (Phase 1, task 1.4) extends the pre-existing recovery (which
+    only flipped Generation rows in status "processing") to:
+      * Generation rows in status "queued" (accepted but never started —
+        the background task died with the server, so the row would
+        otherwise sit "queued" forever);
+      * BatchJob rows in any non-terminal state ("queued" / "processing").
+    Every orphaned row becomes "failed" with the same honest error
+    message — "failed", not "cancelled", because the work did not
+    complete and the user did not cancel it. NOTHING auto-resumes in
+    Phase 1 (resume is a later phase); the user re-submits. Partial
+    results are untouched: a batch's completed videos stay "success",
+    and only its un-attempted remainder is lost. Terminal rows
+    (done/failed/cancelled) are never touched.
+
+    Runs at startup, before the app serves requests, so there is no race
+    with a live background task. Returns the ids it marked, by kind.
+    """
     from database import AsyncSessionLocal as _Session
-    from models import Generation as _Gen
+    from models import Generation as _Gen, BatchJob as _Batch
     from sqlalchemy import update as _update
+    from datetime import datetime as _datetime
     import logging as _logging
     _log = _logging.getLogger(__name__)
     async with _Session() as _sess:
         result = await _sess.execute(
             _update(_Gen)
-            .where(_Gen.status == "processing")
-            .values(status="failed", error_message="Orphaned: server restarted during generation. Please re-submit.")
+            .where(_Gen.status.in_(["processing", "queued"]))
+            .values(status="failed", error_message=ORPHANED_ERROR_MESSAGE)
             .returning(_Gen.id)
         )
-        orphans = [row[0] for row in result.fetchall()]
+        orphan_gens = [row[0] for row in result.fetchall()]
+        result = await _sess.execute(
+            _update(_Batch)
+            .where(_Batch.status.in_(["queued", "processing"]))
+            .values(
+                status="failed",
+                error_message=ORPHANED_ERROR_MESSAGE,
+                completed_at=_datetime.utcnow(),
+            )
+            .returning(_Batch.id)
+        )
+        orphan_batches = [row[0] for row in result.fetchall()]
         await _sess.commit()
-    if orphans:
-        _log.warning(f"[startup] Marked {len(orphans)} orphaned processing video(s) as failed: ids={orphans}")
+    if orphan_gens:
+        _log.warning(f"[startup] Marked {len(orphan_gens)} orphaned video(s) as failed: ids={orphan_gens}")
+    if orphan_batches:
+        _log.warning(f"[startup] Marked {len(orphan_batches)} orphaned batch(es) as failed: ids={orphan_batches}")
+    return {"generations": orphan_gens, "batch_jobs": orphan_batches}
+
+
+@app.on_event("startup")
+async def startup():
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    # Recovery: mark any orphaned 'processing'/'queued' video rows and
+    # non-terminal batch rows as 'failed' (see recover_orphaned_jobs).
+    await recover_orphaned_jobs()
 
     no_spend_flags = {
         "video_generation_dry_run": os.getenv("VIDEO_GENERATION_DRY_RUN", "1"),

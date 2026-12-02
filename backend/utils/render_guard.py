@@ -101,9 +101,16 @@ async def acquire_render_slot() -> object:
     global _active_renders
     async with _active_lock:
         if _active_renders >= max_concurrent_video_renders():
+            # Gate 4: a second concurrent request keeps its 429, but now
+            # gets a Retry-After header and a clear message saying what is
+            # busy and what to do — instead of a bare "already active".
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Another video render is already active.",
+                detail=(
+                    "Another video render is already active. Only one render "
+                    "runs at a time — please retry shortly."
+                ),
+                headers={"Retry-After": "60"},
             )
         _active_renders += 1
     return object()

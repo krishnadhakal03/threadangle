@@ -14,14 +14,22 @@ from urllib.parse import quote
 
 import httpx
 
-from fastapi import APIRouter, Depends, HTTPException, Body, BackgroundTasks, File, Form, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Body, BackgroundTasks, File, Form, Header, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, func
 
 from database import get_db, AsyncSessionLocal
-from models import User, Generation
+from models import User, Generation, BatchJob
+from utils.batch_queue import (
+    batch_is_cancelled,
+    create_batch_row,
+    find_batch_by_idempotency_key,
+    mark_batch_processing,
+    refresh_batch_progress,
+)
 from utils.ai import extract_content_from_url, generate_content as ai_generate, build_prompt, parse_response, generate_video_plan, client as anthropic_client
 from utils.youtube import is_youtube_url, get_youtube_transcript, get_video_metadata
 from utils.voice_learning import analyze_user_voice, build_voice_prompt, should_trigger_voice_learning
@@ -653,27 +661,11 @@ async def run_generate(
         shorts_description = ai_output.get("shorts_description") or ""
         shorts_tags = ai_output.get("shorts_tags") or ""
 
-        # --- PATCH: Generate TTS audio for the script ---
-        script_text = ai_output.get("final_script") or ai_output.get("script") or extracted_text
-        # Shadow video pipeline in /generate always uses stock + no TTS to prevent
-        # credit leakage on every content generation. Use /video/free for full production video.
-        dry_run = True
-        audio_file_path = None
-        print("[/generate] Shadow video pipeline: stock-only, no TTS (use /video/free for AI video).")
-
-        # --- PATCH: Build video plan and assemble video with audio ---
-        parts = parse_script(script_text)
-        duration = resolve_duration_seconds(parts)
-        scene_plan = build_scene_plan(parts, duration)
-        run_id = new_run_id()
-        fetch_mode = "stock" if dry_run else None
-        scenes = await fetch_scene_clips(scene_plan, run_id, mode=fetch_mode)
-        video_result = assemble_video(scenes, run_id, audio_path=audio_file_path)
-
-        print(f"[VIDEO] Video generated: {video_result['video_path']}")
-        if video_result.get('thumbnail_path'):
-            print(f"[THUMBNAIL] Thumbnail generated: {video_result['thumbnail_path']}")
-
+        # Gate 4: this endpoint produces TEXT ONLY. The old shadow render
+        # (stock-clip fetch + ffmpeg assemble on every /api/generate/ call)
+        # is removed — video is produced only through the video endpoints
+        # (/api/generate/video/free, /video/generate-from-preview,
+        # /api/batch/generate). No stock fetch, no ffmpeg here.
         # Success path — save record and charge credit
         new_gen = Generation(
             user_id=current_user.id,
@@ -689,9 +681,6 @@ async def run_generate(
             shorts_description=shorts_description or None,
             shorts_tags=shorts_tags or None,
             status="success",
-            video_file=video_result["video_path"],
-            video_duration_seconds=duration,
-            video_thumbnail=video_result.get("thumbnail_path"),
         )
         current_user.usage_count += 1
         current_user.successful_generations_count = (current_user.successful_generations_count or 0) + 1
@@ -787,8 +776,8 @@ async def run_generate(
                 "limit": 5 if current_user.plan == "free" else (30 if current_user.plan == "solo" else 100),
                 "plan": current_user.plan,
             },
-            "video_file": video_result["video_path"],
-            "audio_file": audio_file_path,
+            "video_file": None,
+            "audio_file": None,
         }
 
     except Exception as exc:
@@ -1005,6 +994,14 @@ async def generate_free_video(
 
 
 
+    # Gate 4: acquire the render slot BEFORE burning TTS. Previously TTS
+    # ran first and a second concurrent request burned a voiceover and then
+    # failed at the slot — wasted spend and a confusing error. The slot is
+    # released exactly once on every path after this point: the two early
+    # 400s below release explicitly, the render try/except releases on
+    # error, and the normal path releases after the try.
+    render_token = await acquire_render_slot()
+
     # --- Generate TTS audio for the script (direct call, robust) ---
     # Batch 2A: FIX - Always use parsed parts to avoid [HOOK][BODY][CTA] markers in TTS
     from routes.voice_gen import generate_voice, VoiceGenRequest
@@ -1017,6 +1014,7 @@ async def generate_free_video(
     if not dry_run:
         quality_issue = _script_quality_issue(script_text)
         if quality_issue:
+            await release_render_slot(render_token)
             raise HTTPException(status_code=400, detail=quality_issue)
 
     if dry_run:
@@ -1048,6 +1046,7 @@ async def generate_free_video(
         audio_warning = "Audio was not generated; explicit silent fallback was used."
 
     if not dry_run and is_audio_required_enabled() and not audio_path and not is_silent_fallback_enabled(requested_tts_provider):
+        await release_render_slot(render_token)
         raise HTTPException(
             status_code=400,
             detail=(
@@ -1056,7 +1055,6 @@ async def generate_free_video(
             ),
         )
 
-    render_token = await acquire_render_slot()
     try:
         scenes = timeline_scenes or build_scene_plan(parts, duration_seconds=duration_seconds)
         for scene in scenes:
@@ -2473,24 +2471,46 @@ async def generate_video_from_approved_preview(
         render_enabled=server_video_rendering_enabled(),
     )
 
-    def _upd(percent: int, message: str, step: str = ""):
-        _task_progress[generation_id] = {
+    # Durable progress (Gate 4): _upd writes the in-memory entry AND the
+    # Generation row's progress_json / current_stage, so progress survives
+    # a restart and GET /api/jobs/{id} (and /video/progress/{id}) can read
+    # it from the DB instead of the in-memory dict. The row is attached to
+    # _progress_row once loaded; before that (and when it is missing) only
+    # the in-memory entry is written. A failed DB commit never breaks the
+    # render — the in-memory entry is still updated and the next commit
+    # persists the progress.
+    _progress_row: dict[str, object] = {"session": None, "generation": None}
+
+    async def _upd(percent: int, message: str, step: str = ""):
+        entry = {
             "percent": percent,
             "message": message,
             "step": step,
             "reason": diagnostic_reason,
             "updated_at": datetime.utcnow().isoformat(),
         }
+        _task_progress[generation_id] = entry
+        generation_obj = _progress_row.get("generation")
+        session_obj = _progress_row.get("session")
+        if generation_obj is not None and session_obj is not None:
+            try:
+                generation_obj.progress_json = json.dumps(entry)
+                generation_obj.current_stage = step or None
+                await session_obj.commit()
+            except Exception:
+                pass
 
-    _upd(5, "Starting...", "init")
+    await _upd(5, "Starting...", "init")
 
     async with AsyncSessionLocal() as session:
         row = await session.execute(select(Generation).where(Generation.id == generation_id))
         generation = row.scalar_one_or_none()
         if not generation:
             logger.error(f"[VideoGen] generation_id={generation_id} not found in DB")
-            _upd(0, "Internal error: generation record missing", "error")
+            await _upd(0, "Internal error: generation record missing", "error")
             return
+        _progress_row["session"] = session
+        _progress_row["generation"] = generation
         user_row = await session.execute(select(User).where(User.id == user_id))
         user = user_row.scalar_one_or_none()
         user_email = getattr(user, "email", None)
@@ -2519,7 +2539,7 @@ async def generate_video_from_approved_preview(
         await session.commit()
 
         if effective_dry_run:
-            _upd(100, "Dry run only - no MP4 rendered.", "done")
+            await _upd(100, "Dry run only - no MP4 rendered.", "done")
             generation.status = "success"
             generation.video_scenes_json = json.dumps(scenes)
             generation.video_duration_seconds = int(sum(float(s.get("duration", 5) or 5) for s in scenes)) if scenes else None
@@ -2540,7 +2560,7 @@ async def generate_video_from_approved_preview(
         all_stock_mode = bool(scenes) and all(str(scene.get("method", "")).lower() == "stock" for scene in scenes)
         if all_stock_mode:
             try:
-                _upd(20, "Footage mode detected — building stock clips...", "stock")
+                await _upd(20, "Footage mode detected — building stock clips...", "stock")
                 run_id = new_run_id()
 
                 script_text = (script or "").strip() or " ".join(
@@ -2552,7 +2572,7 @@ async def generate_video_from_approved_preview(
                 audio_warning = None
                 if script_text:
                     if effective_dry_run:
-                        _upd(28, "Dry-run: skipping TTS.", "tts")
+                        await _upd(28, "Dry-run: skipping TTS.", "tts")
                     else:
                         try:
                             tts_result = generate_voice(
@@ -2566,9 +2586,9 @@ async def generate_video_from_approved_preview(
                             audio_path = tts_result.audio_file
                             if getattr(tts_result, "provider", "") == "silent":
                                 audio_warning = getattr(tts_result, "warning", None) or "Audio was not generated; explicit silent fallback was used."
-                                _upd(35, "Silent fallback selected - no audio track generated.", "tts")
+                                await _upd(35, "Silent fallback selected - no audio track generated.", "tts")
                             else:
-                                _upd(35, "Voice track generated.", "tts")
+                                await _upd(35, "Voice track generated.", "tts")
                         except Exception as tts_exc:
                             logger.warning(f"[VideoGen] Stock-mode TTS failed, continuing silent: {tts_exc}")
                             audio_warning = f"Audio was not generated; TTS failed: {str(tts_exc)[:160]}"
@@ -2585,7 +2605,7 @@ async def generate_video_from_approved_preview(
                         "Retry with Free TTS or fix ElevenLabs settings."
                     )
                     await session.commit()
-                    _upd(0, generation.error_message, "error")
+                    await _upd(0, generation.error_message, "error")
                     return
 
                 source_durations = [float(_normalize_scene_duration(scene.get("duration", 5), default=5)) for scene in scenes]
@@ -2697,7 +2717,7 @@ async def generate_video_from_approved_preview(
                         available_credits=0.0,
                     )
                 )
-                _upd(75, "Assembling footage video...", "render")
+                await _upd(75, "Assembling footage video...", "render")
                 render_result = await run_with_render_timeout(
                     asyncio.to_thread(assemble_video, stock_scenes, run_id=run_id, audio_path=audio_path)
                 )
@@ -2773,7 +2793,7 @@ async def generate_video_from_approved_preview(
                 generation.thumbnail_text = (seo_metadata or {}).get("thumbnail_text") if isinstance(seo_metadata, dict) else None
                 generation.error_message = audio_warning
                 await session.commit()
-                _upd(100, "Footage video complete.", "done")
+                await _upd(100, "Footage video complete.", "done")
                 _log_preview_render_diag(
                     event="persist_success",
                     user_email=user_email,
@@ -2798,7 +2818,7 @@ async def generate_video_from_approved_preview(
                     tts_provider=tts_provider,
                     failure_reason=str(exc)[:180],
                 )
-                _upd(0, f"Failed: {str(exc)[:120]}", "error")
+                await _upd(0, f"Failed: {str(exc)[:120]}", "error")
                 try:
                     generation.status = "failed"
                     generation.error_message = str(exc)[:500]
@@ -2817,7 +2837,7 @@ async def generate_video_from_approved_preview(
         try:
             runway = RunwayMLClient()
 
-            _upd(15, "Submitting scene 1 to RunwayML...", "runway")
+            await _upd(15, "Submitting scene 1 to RunwayML...", "runway")
 
             # ── Scene 0: image → video ────────────────────────────────────────
             task_ids = []
@@ -2840,7 +2860,7 @@ async def generate_video_from_approved_preview(
             total_scenes = len(scenes)
             for idx, scene in enumerate(scenes[1:], start=1):
                 pct = 15 + int((idx / total_scenes) * 55)
-                _upd(pct, f"Rendering scene {idx + 1} of {total_scenes}...", "runway")
+                await _upd(pct, f"Rendering scene {idx + 1} of {total_scenes}...", "runway")
 
                 img_url = scene.get("image_url")
                 method = scene.get("method", "generate")
@@ -2870,7 +2890,7 @@ async def generate_video_from_approved_preview(
                 credits_used += float(clip["credits_used"])
 
             # ── Persist results ───────────────────────────────────────────────
-            _upd(95, "Saving results...", "saving")
+            await _upd(95, "Saving results...", "saving")
             generation.status = "success"
             generation.video_run_id = task_ids[0] if task_ids else None
             generation.video_file = json.dumps(clips)
@@ -2879,11 +2899,11 @@ async def generate_video_from_approved_preview(
             generation.total_cost_usd = round(credits_used * 0.01, 4)
             generation.error_message = None
             await session.commit()
-            _upd(100, "Video generation complete!", "done")
+            await _upd(100, "Video generation complete!", "done")
             _task_progress.pop(generation_id, None)  # clean up on success
         except Exception as exc:
             logger.error(f"[VideoGen] generation_id={generation_id} failed: {exc}", exc_info=True)
-            _upd(0, f"Failed: {str(exc)[:120]}", "error")
+            await _upd(0, f"Failed: {str(exc)[:120]}", "error")
             try:
                 generation.status = "failed"
                 generation.error_message = str(exc)[:500]
@@ -2959,13 +2979,18 @@ async def generate_video_from_preview(
     generation_id = generation.id
 
     # Seed the progress tracker so the polling endpoint can respond instantly.
+    # Gate 4: the seed is persisted on the row too (percent 0 — no work has
+    # been done yet; a queued job must never report a made-up percentage).
     _task_progress[generation_id] = {
-        "percent": 2,
+        "percent": 0,
         "message": "Queued for dry-run metadata validation..." if effective_dry_run else "Queued for real free-footage render...",
         "step": "queued",
         "reason": diagnostic_reason,
         "updated_at": datetime.utcnow().isoformat(),
     }
+    generation.progress_json = json.dumps(_task_progress[generation_id])
+    generation.current_stage = "queued"
+    await db.commit()
     _log_preview_render_diag(
         event="queued_created",
         user_email=getattr(current_user, "email", None),
@@ -3013,10 +3038,23 @@ async def _generate_video_from_preview_with_slot(render_token: object, **kwargs)
             if generation_id:
                 async with AsyncSessionLocal() as session:
                     from sqlalchemy import update as sa_update
+                    # Gate 4: the timeout also persists the error progress
+                    # on the row, so the DB (not just the in-memory dict)
+                    # records why the job failed.
                     await session.execute(
                         sa_update(Generation)
                         .where(Generation.id == generation_id)
-                        .values(status="failed", error_message=f"Video render exceeded timeout: {exc}"[:500])
+                        .values(
+                            status="failed",
+                            error_message=f"Video render exceeded timeout: {exc}"[:500],
+                            progress_json=json.dumps({
+                                "percent": 0,
+                                "message": "Video render exceeded timeout.",
+                                "step": "error",
+                                "updated_at": datetime.utcnow().isoformat(),
+                            }),
+                            current_stage="error",
+                        )
                     )
                     await session.commit()
                 _task_progress[int(generation_id)] = {
@@ -3105,10 +3143,21 @@ async def get_video_generation_progress(
                 "updated_at": None,
             }
 
-    progress = _task_progress.get(generation_id) or {
-        "percent": 5,
-        "message": "Processing...",
-        "step": "processing",
+    # Durable progress (Gate 4): the DB row is the source of truth after a
+    # restart, when the in-memory dict is gone. The in-memory entry wins
+    # while the job is live (it is the freshest write). NEVER fabricate a
+    # percentage: when no progress was ever reported, percent is null and
+    # the message says so — not a made-up "Processing... 5%".
+    stored_progress = None
+    if generation.progress_json:
+        try:
+            stored_progress = json.loads(generation.progress_json)
+        except Exception:
+            stored_progress = None
+    progress = _task_progress.get(generation_id) or stored_progress or {
+        "percent": None,
+        "message": "Queued — no progress reported yet.",
+        "step": generation.current_stage or "queued",
         "updated_at": None,
     }
     return {"generation_id": generation_id, "status": generation.status, **progress}
@@ -3762,13 +3811,59 @@ async def generate_batch_videos(
     request: BatchVideoRequest,
     background_tasks: BackgroundTasks,
     current_user: User = Depends(require_video_render_access),
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    """Queue a batch of videos (one per topic).
+
+    Gate 4: the batch is now a durable ``BatchJob`` row (same as
+    POST /api/batch/generate) — ``total`` is the number of topics in the
+    batch, recorded up front, so a batch killed mid-flight can never
+    report a smaller total and look complete. Per-video state lives in
+    the placeholder ``Generation`` rows, exactly as before. A repeat
+    submit with the same Idempotency-Key returns the original batch.
+    Response shape is unchanged for the frontend (Video Studio polls
+    GET /video/batch/{batch_id}).
+    """
     if not request.topics:
         raise HTTPException(status_code=400, detail="Please provide at least one topic")
     assert_video_duration_allowed(request.duration)
 
+    if idempotency_key:
+        existing = await find_batch_by_idempotency_key(db, current_user.id, idempotency_key)
+        if existing is not None:
+            return {
+                "batch_id": existing.id,
+                "total_videos": existing.total_videos,
+                "status": existing.status,
+                "duplicate": True,
+            }
+
     batch_id = str(uuid.uuid4())
     render_token = await acquire_render_slot()
+    try:
+        await create_batch_row(
+            db,
+            batch_id=batch_id,
+            user_id=current_user.id,
+            total=len(request.topics),
+            topics=list(request.topics),
+            niche=request.niche,
+            idempotency_key=idempotency_key,
+        )
+    except IntegrityError:
+        # Lost a race with an identical submit; return the original batch.
+        await db.rollback()
+        existing = await find_batch_by_idempotency_key(db, current_user.id, idempotency_key)
+        await release_render_slot(render_token)
+        if existing is not None:
+            return {
+                "batch_id": existing.id,
+                "total_videos": existing.total_videos,
+                "status": existing.status,
+                "duplicate": True,
+            }
+        raise
     background_tasks.add_task(
         _generate_batch_videos_with_slot,
         render_token,
@@ -3781,6 +3876,7 @@ async def generate_batch_videos(
         "batch_id": batch_id,
         "total_videos": len(request.topics),
         "status": "queued",
+        "duplicate": False,
     }
 
 
@@ -3791,7 +3887,17 @@ async def _generate_batch_videos_with_slot(
     user_id: int,
 ):
     try:
+        first = True
         for topic in request.topics:
+            # A batch cancelled (DELETE /api/jobs/{id}) while queued stops
+            # here — the remaining topics are never attempted.
+            async with AsyncSessionLocal() as session:
+                if await batch_is_cancelled(session, batch_id):
+                    break
+            if first:
+                async with AsyncSessionLocal() as session:
+                    await mark_batch_processing(session, batch_id)
+                first = False
             task_request = GenerateVideoRequest(
                 script=topic,
                 duration_seconds=request.duration,
@@ -3811,6 +3917,11 @@ async def _generate_batch_videos_with_slot(
                         .values(status="failed", error_message=f"Video render exceeded timeout: {exc}"[:500])
                     )
                     await session.commit()
+            # Recompute the batch counters + terminal status from the
+            # Generation rows after every item (partial results kept;
+            # a killed batch stays non-terminal until startup recovery).
+            async with AsyncSessionLocal() as session:
+                await refresh_batch_progress(session, batch_id)
     finally:
         await release_render_slot(render_token)
 
@@ -3821,6 +3932,23 @@ async def get_batch_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_full_access_user),
 ):
+    """Poll batch progress (Video Studio).
+
+    Gate 4: ``total`` comes from the BatchJob row — the number of rows in
+    the batch, recorded when it was queued — never from the number of
+    Generation rows attempted so far. A batch killed after 3 of 10 videos
+    reports total=10, completed=3, status="failed" (after startup
+    recovery), never 3/3 "complete". Batches created before Gate 4 have
+    no BatchJob row; for those the total is the rows seen so far and the
+    status is derived from the rows (documented fallback, not the norm).
+    """
+    batch_result = await db.execute(
+        select(BatchJob).where(
+            BatchJob.id == batch_id, BatchJob.user_id == current_user.id
+        )
+    )
+    batch = batch_result.scalar_one_or_none()
+
     rows = await db.execute(
         select(Generation)
         .where(and_(Generation.batch_id == batch_id, Generation.user_id == current_user.id))
@@ -3832,9 +3960,17 @@ async def get_batch_status(
     failed = sum(1 for v in videos if v.status == "failed")
     processing = sum(1 for v in videos if v.status == "processing")
 
+    if batch is not None:
+        total = batch.total_videos or 0
+        status = batch.status
+    else:
+        total = len(videos)
+        status = "processing" if processing else ("done" if videos else "unknown")
+
     return {
         "batch_id": batch_id,
-        "total": len(videos),
+        "status": status,
+        "total": total,
         "completed": completed,
         "failed": failed,
         "processing": processing,

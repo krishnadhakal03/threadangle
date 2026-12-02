@@ -9,17 +9,24 @@ Endpoints:
   POST /api/batch/generate       — queue a batch
   GET  /api/batch/{batch_id}     — poll status and results
   GET  /api/batch/               — list user's batches
+
+Gate 4 (Phase 1, task 1.4): this is the ONE batch implementation. All
+batch state lives in the DB-backed ``BatchJob`` table plus one
+``Generation`` row per video (see utils/batch_queue.py for the shared
+helpers). ``total`` is the number of rows in the batch, never the number
+attempted so far, so a killed batch can never look complete; partial
+results are kept, never discarded; a batch where every video failed
+reports status ``failed``, not ``done``.
 """
 from __future__ import annotations
 
 import json
-import uuid
 import asyncio
-from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Header
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -27,6 +34,14 @@ from database import get_db, AsyncSessionLocal
 from models import User, Generation, BatchJob
 from auth import require_full_access_user
 
+from utils.batch_queue import (
+    batch_is_cancelled,
+    create_batch_row,
+    find_batch_by_idempotency_key,
+    mark_batch_failed,
+    mark_batch_processing,
+    refresh_batch_progress,
+)
 from utils.video_pipeline import (
     parse_script,
     build_scene_plan,
@@ -69,6 +84,17 @@ class BatchStatusResponse(BaseModel):
     videos: List[dict]
 
 
+def _create_response(batch: BatchJob, duplicate: bool = False) -> dict:
+    return {
+        "batch_id": batch.id,
+        "total_videos": batch.total_videos,
+        "status": batch.status,
+        "estimated_minutes": round((batch.total_videos or 0) * 2.5, 1),
+        "poll_url": f"/api/batch/{batch.id}",
+        "duplicate": duplicate,
+    }
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.post("/generate")
@@ -77,6 +103,7 @@ async def create_batch(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_video_render_access),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     """
     Queue a batch of videos. Returns immediately with batch_id.
@@ -84,30 +111,49 @@ async def create_batch(
 
     No credits consumed at this point — generation happens per-video
     in background tasks.
+
+    Idempotency (Gate 4): a repeat submit with the same Idempotency-Key
+    header for the same user returns the original batch instead of
+    creating a duplicate job. The check runs BEFORE the render slot is
+    acquired, so a duplicate never burns (or blocks on) the slot.
     """
     if not req.topics:
         raise HTTPException(status_code=400, detail="topics list cannot be empty")
     if len(req.topics) > 30:
         raise HTTPException(status_code=400, detail="Maximum 30 topics per batch")
     assert_video_duration_allowed(req.duration_seconds)
+
+    if idempotency_key:
+        existing = await find_batch_by_idempotency_key(db, current_user.id, idempotency_key)
+        if existing is not None:
+            return _create_response(existing, duplicate=True)
+
     token = await acquire_render_slot()
 
-    batch_id = f"batch_{uuid.uuid4().hex[:12]}"
-    batch = BatchJob(
-        id=batch_id,
-        user_id=current_user.id,
-        total_videos=len(req.topics),
-        status="queued",
-        niche=req.niche,
-        topics_json=json.dumps(req.topics),
-    )
-    db.add(batch)
-    await db.commit()
+    try:
+        batch = await create_batch_row(
+            db,
+            user_id=current_user.id,
+            total=len(req.topics),
+            topics=req.topics,
+            niche=req.niche,
+            idempotency_key=idempotency_key,
+        )
+    except IntegrityError:
+        # Lost a race with an identical submit: the unique index on
+        # (user_id, idempotency_key) rejected the duplicate. Return the
+        # original batch instead of failing the request.
+        await db.rollback()
+        existing = await find_batch_by_idempotency_key(db, current_user.id, idempotency_key)
+        await release_render_slot(token)
+        if existing is not None:
+            return _create_response(existing, duplicate=True)
+        raise
 
     background_tasks.add_task(
         _generate_batch_with_slot,
         token=token,
-        batch_id=batch_id,
+        batch_id=batch.id,
         topics=req.topics,
         niche=req.niche,
         duration_seconds=req.duration_seconds,
@@ -116,13 +162,7 @@ async def create_batch(
         user_id=current_user.id,
     )
 
-    return {
-        "batch_id": batch_id,
-        "total_videos": len(req.topics),
-        "status": "queued",
-        "estimated_minutes": round(len(req.topics) * 2.5, 1),
-        "poll_url": f"/api/batch/{batch_id}",
-    }
+    return _create_response(batch)
 
 
 async def _generate_batch_with_slot(
@@ -137,6 +177,11 @@ async def _generate_batch_with_slot(
 ):
     try:
         for idx, topic in enumerate(topics):
+            # A batch cancelled (DELETE /api/jobs/{id}) while queued stops
+            # here — the remaining topics are never attempted.
+            async with AsyncSessionLocal() as db:
+                if await batch_is_cancelled(db, batch_id):
+                    break
             try:
                 await run_with_render_timeout(
                     _generate_one(
@@ -151,13 +196,13 @@ async def _generate_batch_with_slot(
                     )
                 )
             except TimeoutError as exc:
+                # One video wedged the render slot: fail the whole batch
+                # honestly (remaining topics are never attempted) and stop.
+                # Videos already rendered stay in the DB as partial results.
                 async with AsyncSessionLocal() as db:
-                    result = await db.execute(select(BatchJob).where(BatchJob.id == batch_id))
-                    batch = result.scalar_one_or_none()
-                    if batch:
-                        batch.status = "failed"
-                        batch.error_message = f"Video render exceeded timeout: {exc}"[:500]
-                        await db.commit()
+                    await mark_batch_failed(
+                        db, batch_id, f"Video render exceeded timeout: {exc}"
+                    )
                 break
     finally:
         await release_render_slot(token)
@@ -196,7 +241,13 @@ async def get_batch_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_full_access_user),
 ):
-    """Poll batch progress. Returns per-video status and download URLs."""
+    """Poll batch progress. Returns per-video status and download URLs.
+
+    ``total`` is the number of rows in the batch (BatchJob.total_videos),
+    counted from the DB — never the number of videos attempted so far.
+    completed/failed are counted from the Generation rows, the source of
+    truth; the stored counters are only a cache.
+    """
     result = await db.execute(
         select(BatchJob)
         .where(BatchJob.id == batch_id, BatchJob.user_id == current_user.id)
@@ -223,13 +274,14 @@ async def get_batch_status(
     est_remaining = round(remaining * 2.5, 1) if remaining > 0 else 0.0
 
     return {
-        "batch_id": batch_id,
+        "batch_id": batch.id,
         "status": batch.status,
         "total": total,
         "completed": completed,
         "failed": failed,
         "progress_pct": progress_pct,
         "estimated_minutes_remaining": est_remaining,
+        "error": batch.error_message if batch.status == "failed" else None,
         "videos": [
             {
                 "id": v.id,
@@ -258,18 +310,21 @@ async def _generate_one(
     user_id: int,
     position: int,
 ):
-    """Background task: generate a single video and save the Generation record."""
+    """Background task: generate a single video and save the Generation record.
+
+    Every outcome is persisted: a success writes a "success" Generation
+    row, a failure writes a "failed" Generation row with the error. The
+    batch counters + terminal status are recomputed from those rows by
+    refresh_batch_progress, so partial results are never lost and the
+    batch can never claim completion for videos that were never attempted.
+    """
     async with AsyncSessionLocal() as db:
         try:
             print(f"[BATCH] {batch_id} [{position}] Starting: {topic}")
 
             # ── Update batch status to processing on first item ────────────
             if position == 0:
-                result = await db.execute(select(BatchJob).where(BatchJob.id == batch_id))
-                batch = result.scalar_one_or_none()
-                if batch:
-                    batch.status = "processing"
-                    await db.commit()
+                await mark_batch_processing(db, batch_id)
 
             # ── Build script from topic ────────────────────────────────────
             script_text = topic   # Topic IS the hook text for batch mode
@@ -324,17 +379,8 @@ async def _generate_one(
                 total_cost_usd=round(runway_credits * 0.01 + (el_chars / 1000.0) * 0.30, 4),
             )
             db.add(gen)
-
-            # Update batch counters
-            result = await db.execute(select(BatchJob).where(BatchJob.id == batch_id))
-            batch = result.scalar_one_or_none()
-            if batch:
-                batch.completed_videos = (batch.completed_videos or 0) + 1
-                if (batch.completed_videos + (batch.failed_videos or 0)) >= batch.total_videos:
-                    batch.status = "done"
-                    batch.completed_at = datetime.utcnow()
-
             await db.commit()
+            await refresh_batch_progress(db, batch_id)
             print(f"[BATCH] {batch_id} [{position}] Done: {topic}")
 
         except Exception as exc:
@@ -350,13 +396,7 @@ async def _generate_one(
                     topic=topic[:255],
                 )
                 db.add(fail_gen)
-                result = await db.execute(select(BatchJob).where(BatchJob.id == batch_id))
-                batch = result.scalar_one_or_none()
-                if batch:
-                    batch.failed_videos = (batch.failed_videos or 0) + 1
-                    if (batch.completed_videos + batch.failed_videos) >= batch.total_videos:
-                        batch.status = "done"
-                        batch.completed_at = datetime.utcnow()
                 await db.commit()
+                await refresh_batch_progress(db, batch_id)
             except Exception:
                 pass

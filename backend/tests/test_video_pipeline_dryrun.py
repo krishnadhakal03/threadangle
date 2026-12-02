@@ -803,17 +803,33 @@ class TestVideoFreeEndpointDryRun:
 class TestCreditLeakageGuard:
     def test_generate_endpoint_shadow_pipeline_is_always_dry(self):
         """
-        The shadow video pipeline in /generate must always set dry_run=True
-        regardless of the VIDEO_GENERATION_DRY_RUN env var.
-        Verify by checking the source code contains the guard.
+        Gate 4 (Phase 1, task 1.4) REMOVED the shadow video pipeline from
+        /generate entirely (readiness A10): the text-generation endpoint
+        must not fetch stock clips or run ffmpeg at all — video is
+        produced only through the video endpoints. The old guard this
+        test used to check ("dry_run = True" hardcoded in the shadow
+        pipeline) is gone with the pipeline itself, so the test now
+        asserts the stronger invariant: the run_generate handler contains
+        no fetch_scene_clips / assemble_video call, so no credits can
+        leak on text content generation.
+        Verify by checking the source of the run_generate handler.
         """
         generate_path = BACKEND_DIR / "routes" / "generate.py"
         source = generate_path.read_text(encoding="utf-8")
 
-        # The patch we applied: dry_run = True (hardcoded) in the shadow pipeline
-        assert "dry_run = True" in source, (
-            "CRITICAL: /generate shadow pipeline must always use dry_run=True "
-            "to prevent ElevenLabs credit leakage on text content generation"
+        start = source.index("async def run_generate(")
+        rest = source[start:]
+        end = rest.index("\n@router.", 1)
+        handler_source = rest[:end]
+
+        assert "fetch_scene_clips" not in handler_source, (
+            "CRITICAL: /generate must not fetch stock clips — the shadow "
+            "render was removed in Gate 4 (A10). Video is produced only "
+            "through the video endpoints."
+        )
+        assert "assemble_video" not in handler_source, (
+            "CRITICAL: /generate must not assemble video (ffmpeg) — the "
+            "shadow render was removed in Gate 4 (A10)."
         )
 
     def test_asyncio_run_not_used_in_async_route(self):
