@@ -150,8 +150,11 @@ async def _seed_job(session_factory, **kwargs):
 # ── 0002 migration ───────────────────────────────────────────────────────────
 
 def test_0002_applies_to_snapshot_copy_version_1_to_2(tmp_path):
-    """0002 applies on top of 0001 (1 -> 2), re-run is a no-op, and the new
-    columns are usable through the ORM with zero 'no such column'."""
+    """0002 + 0003 apply on top of 0001 (1 -> 3), re-run is a no-op,
+    and the new columns/tables are usable through the ORM with zero
+    'no such column' / 'no such table'. (Gate 5: the chain gained
+    0003_cost_ledger.sql, so the version after the real migrations
+    dir runs is 3, not 2.)"""
     from migrations.runner import run_migrations
 
     if not SNAPSHOT.exists():
@@ -167,16 +170,19 @@ def test_0002_applies_to_snapshot_copy_version_1_to_2(tmp_path):
     assert first["current_version"] == 1
     assert _user_version(db_path) == 1
 
-    # Now the real migrations dir: only 0002 applies.
+    # Now the real migrations dir: 0002 and 0003 apply.
     second = run_migrations(db_path)
-    assert second["applied"] == ["0002_job_persistence.sql"]
+    assert second["applied"] == [
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+    ]
     assert second["previous_version"] == 1
-    assert second["current_version"] == 2
-    assert _user_version(db_path) == 2
+    assert second["current_version"] == 3
+    assert _user_version(db_path) == 3
 
     third = run_migrations(db_path)
     assert third["applied"] == []
-    assert third["current_version"] == 2
+    assert third["current_version"] == 3
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -396,8 +402,8 @@ def test_progress_survives_restart_and_orphans_recovered(tmp_path):
     assert result.returncode == 0, result.stderr[-3000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout, result.stdout
     assert "HAS_JOBS_GET True" in result.stdout
-    # Migrations ran on boot (0 -> 2).
-    assert _user_version(db_path) == 2
+    # Migrations ran on boot (0 -> 3: 0001 + 0002 + 0003).
+    assert _user_version(db_path) == 3
 
     # Orphaned Generation rows are failed with the honest reason; the
     # persisted progress payload is intact.

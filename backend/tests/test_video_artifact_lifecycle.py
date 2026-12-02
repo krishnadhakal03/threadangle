@@ -185,6 +185,11 @@ def test_success_history_row_exposes_existing_local_mp4(tmp_path, monkeypatch):
 
 
 def test_live_free_footage_rejects_paid_providers_by_default(monkeypatch):
+    # Gate 5: the live /video/free path needs the VIDEO_GENERATION_DRY_RUN
+    # env brake OFF — the brake is non-overridable, so with it on (its
+    # default) dry_run:false is ignored and the request never reaches
+    # the paid-provider check this test exercises.
+    monkeypatch.setenv("VIDEO_GENERATION_DRY_RUN", "0")
     monkeypatch.setenv("ENABLE_SERVER_VIDEO_RENDERING", "true")
     monkeypatch.setenv("VIDEO_RENDER_ALLOWED_USER_EMAIL", "krishna.dhakal03@gmail.com")
     monkeypatch.setenv("MAX_VIDEO_DURATION_SECONDS", "35")

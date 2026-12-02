@@ -478,11 +478,20 @@ async def test_video_free_acquires_slot_before_burning_tts(
     scratch_db, monkeypatch, tmp_path
 ):
     """Order proof: with the slot already held, POST /video/free must
-    429 WITHOUT calling TTS at all (before Gate 4 it burned TTS first)."""
+    429 WITHOUT calling TTS at all (before Gate 4 it burned TTS first).
+
+    Gate 5: the second half of this test needs a LIVE /video/free call
+    (dry_run:false honored), which is only possible with the
+    VIDEO_GENERATION_DRY_RUN env brake OFF — the brake is
+    non-overridable, so with it on the request would stay a dry-run
+    and TTS would never burn. The brake is therefore disabled for the
+    whole test; the first half (429 while the slot is held) passes
+    either way."""
     from routes.generate import router as gen_router
     import routes.generate as gen_mod
     from utils.render_guard import acquire_render_slot, release_render_slot
 
+    monkeypatch.setenv("VIDEO_GENERATION_DRY_RUN", "0")
     override_get_db, session_factory, owner_id, _ = scratch_db
     monkeypatch.setattr(gen_mod, "AsyncSessionLocal", session_factory)
 

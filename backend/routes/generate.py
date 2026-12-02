@@ -1023,6 +1023,7 @@ async def generate_free_video(
     import time
     script_text = f"{parts.hook} {parts.body} {parts.cta}"
     audio_path = None
+    tts_result = None  # Gate 5: the actual TTS provider (for honest billing)
     use_free_tts = requested_tts_provider == "free"
 
     if not dry_run:

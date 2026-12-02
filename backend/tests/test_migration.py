@@ -1,9 +1,9 @@
 """Gate 3 — migration runner tests (Phase 1, task 1.3; acceptance A8).
 
-Covers backend/migrations/runner.py + 0001_baseline.sql and
-0002_job_persistence.sql (Gate 4):
-  * 0001 + 0002 apply to a copy of the Phase 0 baseline snapshot (schema
-    still exactly matches models.py, user_version becomes 2);
+Covers backend/migrations/runner.py + 0001_baseline.sql,
+0002_job_persistence.sql (Gate 4) and 0003_cost_ledger.sql (Gate 5):
+  * 0001 + 0002 + 0003 apply to a copy of the Phase 0 baseline snapshot
+    (schema still exactly matches models.py, user_version becomes 3);
   * 0001 builds a fresh empty DB whose schema matches models.py;
   * an old-schema copy (columns dropped) gains exactly the missing columns;
   * re-running the runner is a no-op;
@@ -250,21 +250,28 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 2
-    assert report["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
-    assert _user_version(db_path) == 2
+    assert report["current_version"] == 3
+    assert report["applied"] == [
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+    ]
+    assert _user_version(db_path) == 3
     # Schema still exactly matches models.py (names + types).
     model = _model_columns()
     actual = _db_columns(db_path)
     assert sorted(actual) == sorted(model)
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
-    # 0001 is a no-op on this snapshot (schema already matched), but 0002
-    # genuinely adds columns, so the dump MUST change — by exactly the
-    # 0002 additions and nothing else: the CREATE TABLE lines for
-    # generations and batch_jobs are replaced by versions carrying the new
-    # columns, plus the one new CREATE UNIQUE INDEX line. No row and no
-    # other table/index may differ (user_version is not part of the dump).
+    # 0001 is a no-op on this snapshot (schema already matched), but
+    # 0002 genuinely adds columns and 0003 genuinely adds tables, so
+    # the dump MUST change — by exactly the 0002 + 0003 additions and
+    # nothing else: the CREATE TABLE lines for generations and
+    # batch_jobs are replaced by versions carrying the new columns,
+    # the two new CREATE TABLE lines (cost_ledger, job_events) appear,
+    # plus the six new CREATE [UNIQUE] INDEX lines (1 from 0002, 5
+    # from 0003). No row and no other table/index may differ
+    # (user_version is not part of the dump).
     after_lines = _dump_lines(db_path)
     removed = [line for line in before_lines if line not in after_lines]
     added = [line for line in after_lines if line not in before_lines]
@@ -274,7 +281,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         or line.startswith("CREATE TABLE batch_jobs")
         for line in removed
     )
-    assert len(added) == 3, added
+    assert len(added) == 10, added
     assert any(
         line.startswith("CREATE TABLE generations")
         and "progress_json" in line
@@ -287,8 +294,35 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         for line in added
     )
     assert any(
+        line.startswith("CREATE TABLE cost_ledger")
+        and "generation_id" in line
+        and "credits_planned" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE TABLE job_events")
+        and "job_id" in line
+        and "detail" in line
+        for line in added
+    )
+    assert any(
         line.startswith("CREATE UNIQUE INDEX")
         and "ix_batch_jobs_user_idempotency" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE UNIQUE INDEX")
+        and "ix_cost_ledger_generation_provider_resource" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_cost_ledger_generation_provider" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_job_events_job_created" in line
         for line in added
     )
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -302,16 +336,20 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 2
-    assert report["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
+    assert report["current_version"] == 3
+    assert report["applied"] == [
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+    ]
     model = _model_columns()
     actual = _db_columns(db_path)
     assert sorted(actual) == sorted(model)
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
     # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
-    # from 0002.
-    assert len(_db_indexes(db_path)) == 19
+    # from 0002 + the 5 cost_ledger / job_events indexes from 0003.
+    assert len(_db_indexes(db_path)) == 24
 
 
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
@@ -325,7 +363,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 2
+    assert report["current_version"] == 3
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -368,16 +406,20 @@ def test_rerun_is_noop(tmp_path):
     db_path = tmp_path / "twice.db"
     _seeded_db(db_path)
     first = run_migrations(db_path)
-    assert first["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
+    assert first["applied"] == [
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+    ]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 2
-    assert second["current_version"] == 2
+    assert second["previous_version"] == 3
+    assert second["current_version"] == 3
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 2
+    assert _user_version(db_path) == 3
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -535,7 +577,8 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout
     assert "migration 0001_baseline.sql applied" in result.stderr
     assert "migration 0002_job_persistence.sql applied" in result.stderr
-    assert _user_version(db_path) == 2
+    assert "migration 0003_cost_ledger.sql applied" in result.stderr
+    assert _user_version(db_path) == 3
     assert sorted(_db_columns(db_path)) == sorted(_model_columns())
 
 
