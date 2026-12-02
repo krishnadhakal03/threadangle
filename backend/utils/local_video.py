@@ -203,20 +203,21 @@ def reset_kill_for_tests() -> None:
 
 
 def evaluate_kill_condition(
-    gen_seconds: float | None = None, error: BaseException | None = None
+    gen_seconds: float | None = None, error: BaseException | None = None,
+    *, limit_seconds: float = KILL_GEN_SECONDS,
 ) -> tuple[bool, str]:
     """Pure kill-condition check: ``(kill, reason)``.
 
-    Kills when the generation took longer than
-    ``KILL_GEN_SECONDS`` (600 s) or when ``error`` is an OOM that
-    offload/tiling could not fix. Any other error is NOT a kill —
-    it is an ordinary generation failure (the router still falls
-    back, but the tier stays enabled).
+    Kills when the generation took longer than ``limit_seconds``
+    (default ``KILL_GEN_SECONDS``, 600 s) or when ``error`` is an
+    OOM that offload/tiling could not fix. Any other error is NOT
+    a kill — it is an ordinary generation failure (the router
+    still falls back, but the tier stays enabled).
     """
-    if gen_seconds is not None and float(gen_seconds) > KILL_GEN_SECONDS:
+    if gen_seconds is not None and float(gen_seconds) > float(limit_seconds):
         return True, (
             f"Wan generation took {float(gen_seconds):.1f}s for a 5s "
-            f"clip — over the {KILL_GEN_SECONDS:.0f}s kill bar"
+            f"clip — over the {float(limit_seconds):.0f}s kill bar"
         )
     if error is not None and _is_oom(error):
         return True, f"Wan generation OOM that offload could not fix: {error}"
@@ -624,7 +625,9 @@ def generate_video(
         "[LOCAL_VIDEO] scene %s seed %s -> %s (gen %.1fs)",
         scene_idx, seed, out_path, elapsed,
     )
-    kill, reason = evaluate_kill_condition(gen_seconds=elapsed)
+    kill, reason = evaluate_kill_condition(
+        gen_seconds=elapsed, limit_seconds=kill_seconds
+    )
     if kill:
         # The clip exists, but the tier is too slow to keep: the
         # kill fires now (before the clip can be routed again) and
@@ -749,7 +752,7 @@ def validate_clip(
     *,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
-    duration_s: float = MAX_SCENE_DURATION_S,
+    duration_s: float | None = None,
     tolerance_s: float = 0.5,
 ) -> dict:
     """Validate a Wan clip with ffprobe (the Gate 8 clip-validity check).
@@ -758,7 +761,18 @@ def validate_clip(
     ``RuntimeError`` naming the defect (wrong size, wrong
     duration, no frames) — a clip that fails validation is never
     routed or rendered.
+
+    ``duration_s`` defaults to the frames-derived clip length
+    (``DEFAULT_NUM_FRAMES / DEFAULT_FPS`` = 33/16 ≈ 2.06 s).
+    Note the plan's shape — "5s, 16fps, 33 frames" — is
+    self-inconsistent: 33 frames at 16 fps is 2.06 s of video,
+    not 5 s. 5 s is the SCENE-length cap (a Wan clip covers the
+    first ~2 s of a ≤ 5 s scene; the assembler holds it to scene
+    length), not the clip length. Callers validating a fixture
+    of a different length pass ``duration_s`` explicitly.
     """
+    if duration_s is None:
+        duration_s = clip_duration_s()
     info = ffprobe_clip(path)
     if (info["width"], info["height"]) != (int(width), int(height)):
         raise RuntimeError(
