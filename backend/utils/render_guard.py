@@ -9,6 +9,11 @@ from fastapi import Depends, HTTPException, status
 
 from auth import BETA_WAITLIST_MESSAGE, get_current_user, user_has_beta_full_access
 from models import User
+from utils.gpu_scheduler import (
+    release_gpu_slot,
+    reset_gpu_scheduler_for_tests,
+    try_acquire_gpu,
+)
 
 
 DEFAULT_ALLOWED_EMAIL = "krishna.dhakal03@gmail.com"
@@ -97,7 +102,23 @@ async def require_video_render_access(
     return current_user
 
 
-async def acquire_render_slot() -> object:
+class _RenderToken:
+    """Opaque slot token. ``gpu_reserved`` tracks whether the GPU slot
+    was reserved alongside the render slot (released together)."""
+
+    def __init__(self, gpu_reserved: bool = False):
+        self.gpu_reserved = gpu_reserved
+
+
+async def acquire_render_slot(use_gpu: bool = False, gpu_vram_mb: int = 0) -> object:
+    """Reserve one render slot — and, for a GPU job, the GPU slot too.
+
+    Phase 3, Gate 1: a GPU job reserves the GPU (via ``gpu_scheduler``)
+    as well as the render slot, so a GPU job and a CPU job can never
+    run concurrently on 8GB VRAM / 16GB RAM. A second job — GPU or CPU
+    — still gets 429 + ``Retry-After: 60``; the 429 contract is
+    unchanged. Default stays 1 concurrent render.
+    """
     global _active_renders
     async with _active_lock:
         if _active_renders >= max_concurrent_video_renders():
@@ -113,20 +134,37 @@ async def acquire_render_slot() -> object:
                 headers={"Retry-After": "60"},
             )
         _active_renders += 1
-    return object()
+    if use_gpu:
+        job_name = f"render-gpu-{_active_renders}"
+        if not try_acquire_gpu(job_name, gpu_vram_mb):
+            # GPU busy (or request over budget): give the render slot
+            # back and report the same 429 — the caller retries later.
+            await release_render_slot(_RenderToken(gpu_reserved=False))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    "The GPU is busy with another heavy job. Only one "
+                    "heavy job runs at a time — please retry shortly."
+                ),
+                headers={"Retry-After": "60"},
+            )
+        return _RenderToken(gpu_reserved=True)
+    return _RenderToken(gpu_reserved=False)
 
 
 async def release_render_slot(token: object | None) -> None:
     global _active_renders
     if token is None:
         return
+    if isinstance(token, _RenderToken) and token.gpu_reserved:
+        release_gpu_slot()
     async with _active_lock:
         _active_renders = max(0, _active_renders - 1)
 
 
 @asynccontextmanager
-async def render_slot():
-    token = await acquire_render_slot()
+async def render_slot(use_gpu: bool = False, gpu_vram_mb: int = 0):
+    token = await acquire_render_slot(use_gpu=use_gpu, gpu_vram_mb=gpu_vram_mb)
     try:
         yield token
     finally:
@@ -140,3 +178,4 @@ async def run_with_render_timeout(coro: Any):
 def reset_render_guard_for_tests() -> None:
     global _active_renders
     _active_renders = 0
+    reset_gpu_scheduler_for_tests()
