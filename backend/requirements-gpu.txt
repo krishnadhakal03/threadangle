@@ -1,0 +1,34 @@
+# ThreadAngle Phase 3 — GPU requirements (LAPTOP-ONLY).
+#
+# Install into the SEPARATE laptop venv, never the base venv:
+#   python -m venv backend\venv-gpu
+#   backend\venv-gpu\Scripts\pip install -r backend\requirements-gpu.txt
+#
+# NEVER add these to backend/requirements.txt: the base backend must
+# boot on a machine with no GPU and no torch (Gate 1 pass criterion).
+# Every version below is pinned — never "latest". Versions verified
+# Dec 2, 2026:
+#   torch 2.9.1+cu128 — plan floor (PROVISIONAL until Gate 0 passes on
+#     the laptop; pin the version that passes S4, do not hard-pin from
+#     the plan). torchvision 0.24.1 / torchaudio 2.9.1 are the torch
+#     2.9 family pairing.
+#   diffusers 0.43.0 (PyPI, Nov 12, 2026), transformers 5.25.0 (PyPI,
+#     Dec 1, 2026), accelerate 1.16.0 (Nov 16, 2026),
+#     faster-whisper 1.2.1 (PyPI), kokoro 0.9.4 (PyPI, Apr 5, 2025),
+#     realesrgan 0.3.0 (PyPI, Sep 20, 2022),
+#     psutil 7.2.2 (PyPI), PyYAML 6.0.4 (PyPI).
+# psutil + PyYAML are also used by the base backend's capability probe
+# and model registry, but both are OPTIONAL there (fallbacks exist), so
+# they stay out of the base requirements too.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.9.1
+torchvision==0.24.1
+torchaudio==2.9.1
+diffusers==0.43.0
+transformers==5.25.0
+accelerate==1.16.0
+faster-whisper==1.2.1
+kokoro==0.9.4
+realesrgan==0.3.0
+psutil==7.2.2
+PyYAML==6.0.4

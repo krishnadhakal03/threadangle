@@ -1,0 +1,127 @@
+# ThreadAngle Phase 3 — local model manifest (plan §5, M1–M8).
+#
+# One record per model. `installed` is NOT stored here — the registry
+# computes it at load time from `local_path` (file/dir) or `import_name`
+# (import check), so a record can never claim to be installed when the
+# file is absent. Nothing downloads from this file: downloads need
+# LOCAL_MODEL_ALLOW_DOWNLOAD=1 plus an explicit approval, with the size
+# shown first. Paths are the LAPTOP paths (C:\AI\models); on the dev VM
+# none of them exist, so every model correctly reports installed: false.
+#
+# Total full set (M1–M8): ~26 GB (plan §5 — the Wan T5-XXL encoder is
+# most of it). Each line is individually approvable; M4/M5/M6 download
+# only if their gate's condition is met (Gate 6 bar / Gate 7 blind win /
+# Gate 8 design note).
+models:
+  - id: faster-whisper-small
+    version: Systran/faster-whisper-small
+    purpose: GPU word timings for karaoke captions
+    license: MIT
+    size_mb: 486
+    vram_mb: 1024
+    ram_mb: 0
+    typical_time_s: 30
+    quality_notes: CTranslate2 INT8; model.bin 484 MB + tokenizer/vocab
+    local_path: 'C:\AI\models\whisper\small'
+    install_check: dir
+    import_name: ''
+    download_command: 'huggingface-cli download Systran/faster-whisper-small --local-dir C:\AI\models\whisper\small'
+    gate: Gate 3
+  - id: faster-whisper-base
+    version: Systran/faster-whisper-base
+    purpose: CPU fallback word timings (current default in caption_generator.py)
+    license: MIT
+    size_mb: 142
+    vram_mb: 0
+    ram_mb: 1024
+    typical_time_s: 60
+    quality_notes: CPU default today; also downloads on first use, approved here explicitly
+    local_path: 'C:\AI\models\whisper\base'
+    install_check: dir
+    import_name: ''
+    download_command: 'huggingface-cli download Systran/faster-whisper-base --local-dir C:\AI\models\whisper\base'
+    gate: Gate 3
+  - id: sdxl-base-1.0
+    version: stabilityai/stable-diffusion-xl-base-1.0
+    purpose: Local images for scenes stock cannot cover
+    license: CreativeML Open RAIL++-M
+    size_mb: 7099
+    vram_mb: 5632
+    ram_mb: 0
+    typical_time_s: 60
+    quality_notes: fp16 weights only (6.94 GB); allowlist file sd_xl_base_1.0.safetensors — never the full ~35 GB repo snapshot
+    local_path: 'C:\AI\models\sdxl\sd_xl_base_1.0.safetensors'
+    install_check: file
+    import_name: ''
+    download_command: 'huggingface-cli download stabilityai/stable-diffusion-xl-base-1.0 sd_xl_base_1.0.safetensors --local-dir C:\AI\models\sdxl'
+    gate: Gate 5
+  - id: realesrgan-x4plus
+    version: xinntao/Real-ESRGAN v0.1.0 (HF mirror amd/realesrgan-x4plus)
+    purpose: Tiled upscale of SDXL plates (1024x1024 -> 1080x1920)
+    license: BSD-3-Clause
+    size_mb: 67
+    vram_mb: 4096
+    ram_mb: 0
+    typical_time_s: 20
+    quality_notes: ONLY if the Gate 6 visual bar is met (>= 2 of 3 plates beat lanczos on the phone test)
+    local_path: 'C:\AI\models\realesrgan\RealESRGAN_x4plus.pth'
+    install_check: file
+    import_name: ''
+    download_command: 'huggingface-cli download amd/realesrgan-x4plus RealESRGAN_x4plus.pth --local-dir C:\AI\models\realesrgan'
+    gate: Gate 6
+  - id: kokoro-82m
+    version: hexgrad/Kokoro-82M
+    purpose: Local TTS voice (alternative to Edge TTS)
+    license: Apache-2.0
+    size_mb: 327
+    vram_mb: 512
+    ram_mb: 0
+    typical_time_s: 5
+    quality_notes: ONLY if it wins the Gate 7 blind comparison; voice files ~0.1 MB each — download only af_heart + 2 alternates, not all 54
+    local_path: 'C:\AI\models\kokoro\kokoro-v1_0.pth'
+    install_check: file
+    import_name: ''
+    download_command: 'huggingface-cli download hexgrad/Kokoro-82M kokoro-v1_0.pth --local-dir C:\AI\models\kokoro'
+    gate: Gate 7
+  - id: wan-2.1-t2v-1.3b
+    version: Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+    purpose: Local video clips (480p, 5s) for scenes that need motion
+    license: Apache-2.0
+    size_mb: 18022
+    vram_mb: 8389
+    ram_mb: 0
+    typical_time_s: 600
+    quality_notes: 'EXPERIMENTAL, LAST, NOT MANDATORY. Repo total ~17.6 GB (DiT 5.68 GB + T5-XXL encoder ~11 GB + VAE). VRAM 8.19 GB claimed (native) vs 11 GB (diffusers docs) - Gate 8 design note reconciles by measurement. Kill condition: one 5s clip > 10 min or unfixable OOM -> re-scope.'
+    local_path: 'C:\AI\models\wan\Wan2.1-T2V-1.3B-Diffusers'
+    install_check: dir
+    import_name: ''
+    download_command: 'huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --local-dir C:\AI\models\wan\Wan2.1-T2V-1.3B-Diffusers'
+    gate: Gate 8
+  - id: torch-cu128
+    version: 2.9.1+cu128
+    purpose: GPU runtime itself (torch + torchvision + torchaudio, CUDA 12.8)
+    license: BSD-3-Clause
+    size_mb: 2560
+    vram_mb: 0
+    ram_mb: 0
+    typical_time_s: 0
+    quality_notes: Floor 2.9.1+cu128 per plan Gate 0 — PROVISIONAL until Gate 0 passes on the laptop; pin the version that passes S4, do not hard-pin from the plan. Installed into the separate backend\venv-gpu, never the base venv.
+    local_path: ''
+    install_check: import
+    import_name: torch
+    download_command: 'pip install torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu128'
+    gate: Gate 0
+  - id: diffusers-stack
+    version: diffusers 0.43.0 / transformers 5.25.0 / accelerate 1.16.0
+    purpose: Model libraries (SDXL + Wan pipelines, text encoders, offload)
+    license: Apache-2.0
+    size_mb: 1024
+    vram_mb: 0
+    ram_mb: 0
+    typical_time_s: 0
+    quality_notes: diffusers >= 0.33 required for WanPipeline; pinned versions verified on PyPI Dec 2, 2026 (diffusers 0.43.0 Nov 12, transformers 5.25.0 Dec 1, accelerate 1.16.0 Nov 16)
+    local_path: ''
+    install_check: import
+    import_name: diffusers
+    download_command: 'pip install -r backend/requirements-gpu.txt'
+    gate: Gate 1
