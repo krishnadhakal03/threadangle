@@ -1,4 +1,5 @@
 import json
+import os
 from typing import List, Dict
 
 from utils.openai_client import chat_complete
@@ -22,6 +23,17 @@ def _fallback_hashtags(keywords: List[str]) -> List[str]:
 def generate_seo(topic: str, niche: str, keywords: List[str]) -> Dict[str, object]:
     if not topic:
         raise ValueError("Topic is required for SEO generation.")
+
+    # Gate 5: dry-run makes ZERO paid calls. With the
+    # VIDEO_GENERATION_DRY_RUN brake on, the OpenAI call below is
+    # skipped entirely and the deterministic fallback is returned —
+    # the same fallback the function already returns when OpenAI fails.
+    if os.getenv("VIDEO_GENERATION_DRY_RUN", "1") == "1":
+        return {
+            "titles": _fallback_titles(topic),
+            "description": f"Discover {topic}.",
+            "hashtags": _fallback_hashtags(keywords or []),
+        }
 
     prompt = (
         "You are a viral video SEO strategist. Create 3 titles, a keyword-rich description, "

@@ -57,8 +57,35 @@ def _parse_json_payload(payload: str) -> dict:
         return json.loads(match.group(0))
 
 
+def _local_fallback_metadata(script: str) -> dict:
+    """Dry-run metadata derived deterministically from the script itself.
+
+    No provider call: the title is the script's own first words, the
+    description is the script text, tags/hashtags stay empty. Used only
+    when the VIDEO_GENERATION_DRY_RUN brake is on (Gate 5).
+    """
+    text = " ".join((script or "").split())
+    text = re.sub(r"\[(?:HOOK|BODY|CTA)\]", "", text).strip()
+    words = text.split()
+    return {
+        "title": (text[:60].strip() or "Untitled video")[:100],
+        "description": text[:180],
+        "tags": [],
+        "hashtags": [],
+        "thumbnail_text": " ".join(words[:5])[:50],
+    }
+
+
 async def generate_youtube_metadata(script: str, niche: str = "general", duration: int = 45) -> dict:
-    """Generate Shorts-focused SEO metadata from script text."""
+    """Generate Shorts-focused SEO metadata from script text.
+
+    Gate 5: dry-run makes ZERO paid calls. With the
+    VIDEO_GENERATION_DRY_RUN brake on, this returns the local fallback
+    above instead of calling Claude — every caller already treats the
+    result as optional (None / missing keys are handled).
+    """
+    if os.getenv("VIDEO_GENERATION_DRY_RUN", "1") == "1":
+        return _local_fallback_metadata(script)
     prompt = f"""You are a viral YouTube SEO expert. Generate optimized metadata for this short video.
 
 VIDEO SCRIPT:

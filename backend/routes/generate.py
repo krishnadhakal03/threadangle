@@ -980,8 +980,14 @@ async def generate_free_video(
         duration_seconds = resolve_duration_seconds(parts, request.duration_seconds)
     assert_video_duration_allowed(duration_seconds)
     run_id = new_run_id()
-    # Per-request dry_run overrides env; falls back to env flag
-    dry_run = request.dry_run if request.dry_run is not None else is_video_dry_run_enabled()
+    # Gate 5: the VIDEO_GENERATION_DRY_RUN env brake is NON-OVERRIDABLE.
+    # A request that sends dry_run:false while the brake is on used to
+    # flip this endpoint live and spend. Now the env brake always wins:
+    # the request can ask for dry-run, never for live. (The approved-
+    # preview worker already ORs the two flags; this endpoint was the
+    # one place a request could override the brake.)
+    env_dry_run = is_video_dry_run_enabled()
+    dry_run = True if env_dry_run else (request.dry_run if request.dry_run is not None else False)
     requested_scene_mode = (request.scene_mode or os.getenv("VIDEO_SCENE_MODE", "stock") or "stock").strip().lower()
     requested_tts_provider = (request.tts_provider or "free").strip().lower()
     if not dry_run and not is_paid_free_video_provider_enabled():
@@ -1359,10 +1365,17 @@ async def plan_video_content(
 
     duration_seconds = resolve_duration_seconds(seed_parts, request.duration_seconds)
 
-    try:
-        planned = generate_video_plan(script_seed, duration_seconds=duration_seconds)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Video planning failed: {str(exc)}")
+    # Gate 5: dry-run makes ZERO paid calls. With the env brake on, the
+    # Claude plan call is skipped — planned stays empty, so the code
+    # below falls back to the local parse_script + build_scene_plan
+    # path (hook/body/cta from the request, empty platform_meta).
+    if is_video_dry_run_enabled():
+        planned = {}
+    else:
+        try:
+            planned = generate_video_plan(script_seed, duration_seconds=duration_seconds)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Video planning failed: {str(exc)}")
 
     final_script = (planned.get("final_script") or script_seed).strip()
     hook = (planned.get("hook") or request.hook or "").strip()
@@ -1715,10 +1728,19 @@ async def generate_video_preview(
     if not authoritative_script:
         raise HTTPException(status_code=400, detail="Provide an updated script or hook/body/cta before generating preview.")
 
-    try:
-        plan = generate_video_plan(script=authoritative_script, duration_seconds=request.duration)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Video planning failed: {str(exc)}")
+    # Gate 5: dry-run makes ZERO paid calls. With the env brake on,
+    # the Claude plan call is skipped entirely — the local
+    # parse_script + build_scene_plan fallback below builds the scenes
+    # instead (same fallback the endpoint already uses when Claude
+    # returns no scenes).
+    env_dry_run = is_video_dry_run_enabled()
+    if env_dry_run:
+        plan = {}
+    else:
+        try:
+            plan = generate_video_plan(script=authoritative_script, duration_seconds=request.duration)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Video planning failed: {str(exc)}")
 
     scenes = plan.get("scenes") if isinstance(plan, dict) else None
     if not isinstance(scenes, list) or not scenes:
@@ -1740,8 +1762,11 @@ async def generate_video_preview(
             request.hook or (request.full_script or request.script or ""),
         )
 
-    if request.scene_mode == "stock":
-        # In stock mode: no character or AI images needed — skip expensive AI calls
+    if request.scene_mode == "stock" or env_dry_run:
+        # In stock mode: no character or AI images needed — skip expensive AI calls.
+        # Gate 5: dry-run uses this branch too, so no character profile
+        # is generated via Claude (generate_character_profile) and no
+        # Gemini/HuggingFace image is fetched below.
         character_profile = {
             "type": "professional person",
             "style": "photorealistic",
@@ -1777,7 +1802,10 @@ async def generate_video_preview(
         credits_per_sec = RUNWAY_CREDITS_PER_SECOND.get(
             (request.runway_model or "gen4.5"), 12
         )
-        if request.scene_mode == "stock":
+        # Gate 5: in dry-run the stock branch is forced (see above) —
+        # 0 credits and a free Pexels thumbnail, never a Gemini /
+        # HuggingFace character image.
+        if request.scene_mode == "stock" or env_dry_run:
             method = "stock"
             credits_cost = 0
             # Fetch real Pexels thumbnail (async, cached 1h) -- no AI calls in stock mode
@@ -3739,6 +3767,47 @@ async def get_api_credit_balances(current_user: User = Depends(require_full_acce
     from utils.runwayml_client import RUNWAYML_API_VERSION
 
     now = _time.time()
+
+    # Gate 5: dry-run makes ZERO paid calls and ZERO hidden probes.
+    # With the VIDEO_GENERATION_DRY_RUN brake on, the live probes
+    # below (Runway balance, ElevenLabs usage, HuggingFace whoami +
+    # inference probe) are ALL skipped — the endpoint reports "skipped"
+    # instead of calling out. This check runs BEFORE the cache read, so
+    # a live result cached before dry-run was enabled is never served
+    # as a dry-run reading, and the skipped result is never written
+    # into the cache. The Gemini figure is an in-process counter (no
+    # network), so it is still reported.
+    if is_video_dry_run_enabled():
+        try:
+            from integrations.gemini_images import _gemini_used_today
+
+            gemini_status = {
+                "used_today": _gemini_used_today,
+                "daily_quota": int(os.getenv("GEMINI_DAILY_QUOTA", "500")),
+                "ok": True,
+                "error": None,
+            }
+        except Exception as exc:
+            gemini_status = {
+                "used_today": None,
+                "daily_quota": None,
+                "ok": False,
+                "error": str(exc)[:80],
+            }
+        skipped = "Dry run — live probe skipped (VIDEO_GENERATION_DRY_RUN=1)"
+        return {
+            "runway": {"balance": None, "ok": False, "error": skipped},
+            "elevenlabs": {
+                "used": None,
+                "limit": None,
+                "remaining": None,
+                "ok": False,
+                "error": skipped,
+            },
+            "gemini": gemini_status,
+            "huggingface": {"ok": False, "model": None, "error": skipped},
+        }
+
     if _credits_cache["data"] is not None and now < _credits_cache["expires"]:
         return _credits_cache["data"]
 

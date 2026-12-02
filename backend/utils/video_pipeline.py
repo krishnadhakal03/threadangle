@@ -3263,7 +3263,13 @@ def render_thumbnail(video_path: str, title_text: str, output_path: str = None) 
     min_luma = float(os.getenv("THUMBNAIL_MIN_LUMA", "24"))
     luma = float(ImageStat.Stat(img.convert("L")).mean[0])
     if luma < min_luma:
-        hf_bg = _generate_hf_thumbnail_background(title_text=title_text, width=1080, height=1920)
+        # Gate 5: dry-run makes ZERO hidden probes — the HuggingFace
+        # inference call for a dark-frame background is skipped when
+        # the VIDEO_GENERATION_DRY_RUN brake is on; the local
+        # enhancement below is used instead.
+        hf_bg = None
+        if os.getenv("VIDEO_GENERATION_DRY_RUN", "1") != "1":
+            hf_bg = _generate_hf_thumbnail_background(title_text=title_text, width=1080, height=1920)
         if hf_bg is not None:
             img = hf_bg.resize((1080, 1920), Image.Resampling.LANCZOS)
             luma = float(ImageStat.Stat(img.convert("L")).mean[0])
