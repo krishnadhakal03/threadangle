@@ -59,6 +59,33 @@ repo root. The backend log also prints the startup env check and the
 | `venv` broken / deps out of date | Delete `backend\venv` and re-run; the launcher recreates it and reinstalls `requirements.txt`. |
 | Frontend shows a blank page / API errors | Check `frontend\.env` has `VITE_API_URL=http://127.0.0.1:8000`, then restart the frontend window (Vite reads `.env` at startup). |
 
+## Phase 2 — creative endpoints (no new env vars)
+
+Phase 2 adds the creative-intelligence API under `/api/creative`
+(full guide: `docs/PHASE2_CREATIVE.md`): topic → hooks → script →
+shot plan → approve → render. The flow is in the Dashboard
+(creative-flow steps) and the VideoEditor "Scenes" tab.
+
+**No new required env vars in Phase 2 — state that explicitly so
+nobody hunts for one.** `ANTHROPIC_API_KEY` was already required for
+non-dry-run planning; `EDGE_TTS_VOICE` already exists (default
+`en-US-GuyNeural`). The creative endpoints obey the same
+`VIDEO_GENERATION_DRY_RUN` brake as the rest of the product: with it
+on, hooks/script/plan return templates with zero Claude calls.
+
+First boot after pulling Phase 2 applies migration 0004
+(`user_version` 3→4: `shot_plans` / `shot_scenes` / `hook_sets`);
+read the startup log's "+ added column" lines. Back up the laptop DB
+first (`.\scripts\backup_db.ps1` — needs `sqlite3` on PATH).
+
+Laptop calibration (Phase 2, Gate 2): the TTS duration constants
+shipped on this VM are UNMEASURED placeholders (Edge TTS was
+unreachable from the dev VM). After the first boot, measure them on
+the laptop — `python backend\scripts\calibrate_tts.py`, or
+`POST /api/creative/tts-calibration` — and confirm the duration
+estimate is within ±10% of the laptop's real Edge TTS narration
+(laptop acceptance L3). Do not edit the constants by hand.
+
 ## Notes
 
 - The backend binds `127.0.0.1` only — it is not reachable from other machines.
