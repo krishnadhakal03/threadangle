@@ -315,6 +315,51 @@ class JobEvents(Base):
     )
 
 
+class BenchmarkRun(Base):
+    """One benchmark run (Phase 3, Gate 9; migration 0006).
+
+    One row per run; the 10 runs are 3 pipelines (P1/P2/P3) x 3
+    durations (30/60/90s) plus 1 repeat of the 30s local-only (P2)
+    run — so there is deliberately NO unique constraint on
+    (pipeline, duration_s): the repeat is a second row with the same
+    pipeline and duration. ``scripts/bench/report.py`` enforces the
+    10-row completeness rule; this table only stores rows.
+
+    ``visual_score`` (1–5) is NULL until the user scores the run on
+    the phone; ``manual_correction_min`` is NULL until the review
+    records the hand-fix time; ``cost_usd_actual`` is the ledger
+    actual, never an estimate (0.0 when the run's generation has no
+    ledger rows at all, NULL when ledger rows exist but no actuals
+    have been recorded yet). Wall/GPU/CPU/cloud/render times are
+    measured with timestamps around each stage by
+    ``scripts/bench/run_bench.py``, never estimated afterwards.
+    """
+    __tablename__ = "benchmark_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pipeline = Column(String, nullable=False)  # "P1" | "P2" | "P3"
+    duration_s = Column(Integer, nullable=False)  # 30 | 60 | 90
+    script_hash = Column(String, nullable=False)  # sha256 of the run's script
+    wall_s = Column(Float, nullable=True)
+    gpu_s = Column(Float, nullable=True)
+    cpu_s = Column(Float, nullable=True)
+    cloud_s = Column(Float, nullable=True)
+    peak_vram_mb = Column(Integer, nullable=True)
+    peak_ram_mb = Column(Integer, nullable=True)
+    render_s = Column(Float, nullable=True)
+    failures = Column(Integer, nullable=True)
+    retries = Column(Integer, nullable=True)
+    cost_usd_actual = Column(Float, nullable=True)
+    manual_correction_min = Column(Float, nullable=True)
+    output_mb = Column(Float, nullable=True)
+    visual_score = Column(Integer, nullable=True)  # 1–5, NULL until scored
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_benchmark_runs_pipeline_duration", "pipeline", "duration_s"),
+    )
+
+
 class HookSet(Base):
     """One set of 5 scored hooks for a BodyTruth topic (Phase 2, Gate 1).
 
