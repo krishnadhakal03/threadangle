@@ -41,3 +41,6 @@ ngrok.zip
 
 .DS_Store
 Thumbs.db
+
+# Local DB backups (Gate 3) — never commit database copies.
+backups/
