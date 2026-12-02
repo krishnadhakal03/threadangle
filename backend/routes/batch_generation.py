@@ -52,6 +52,13 @@ from utils.video_pipeline import (
     new_run_id,
 )
 from routes.voice_gen import generate_voice, VoiceGenRequest
+from utils.cost import (
+    elevenlabs_chars_for,
+    elevenlabs_cost_usd,
+    record_costs,
+    runway_actual_credits,
+    runway_cost_usd,
+)
 from utils.render_guard import (
     acquire_render_slot,
     assert_video_duration_allowed,
@@ -335,10 +342,15 @@ async def _generate_one(
             run_id = new_run_id()
 
             # ── Generate voiceover (ElevenLabs or pyttsx3 fallback) ────────
+            # Gate 5: capture the ACTUAL TTS provider — generate_voice
+            # tries ElevenLabs first and falls back to free voices, so
+            # the delivered voice (not the attempt) decides the bill.
             audio_path = None
+            tts_provider_actual = None
             try:
                 tts = generate_voice(VoiceGenRequest(text=script_text))
                 audio_path = tts.audio_file
+                tts_provider_actual = getattr(tts, "provider", None)
             except Exception as tts_exc:
                 print(f"[BATCH] TTS failed for '{topic}': {tts_exc}")
 
@@ -357,10 +369,25 @@ async def _generate_one(
                 asyncio.to_thread(assemble_video, scenes, run_id=run_id, audio_path=audio_path)
             )
 
-            runway_credits = round(
+            # Gate 5 — cost integrity (all spend through record_costs()):
+            # Runway actual is the credits of the scenes whose clip
+            # really came from Runway, not the planned estimate; a scene
+            # that fell back to stock cost 0. ElevenLabs bills ONLY when
+            # the delivered voice actually came from ElevenLabs. The old
+            # code billed the planned Runway figure AND len(script_text)
+            # ElevenLabs chars for every video — including free-TTS ones
+            # (this request tries ElevenLabs first, so the planned
+            # ElevenLabs figure is the script length).
+            runway_credits_planned = round(
                 sum(float(getattr(s, "credits_cost", 0.0) or 0.0) for s in scenes), 2
             )
-            el_chars = len(script_text)
+            runway_credits = runway_actual_credits(scenes)
+            el_chars_planned = len(script_text)
+            el_chars = elevenlabs_chars_for(
+                text=script_text, actual_provider=tts_provider_actual
+            )
+            runway_cost = runway_cost_usd(runway_credits)
+            el_cost = elevenlabs_cost_usd(el_chars)
 
             gen = Generation(
                 user_id=user_id,
@@ -376,9 +403,34 @@ async def _generate_one(
                 topic=topic[:255],
                 runway_credits_used=runway_credits,
                 elevenlabs_credits_used=el_chars,
-                total_cost_usd=round(runway_credits * 0.01 + (el_chars / 1000.0) * 0.30, 4),
+                total_cost_usd=round(runway_cost + el_cost, 4),
             )
             db.add(gen)
+            # Flush for the id, record both providers in the ledger
+            # (planned + actual), then commit once. The Generation cost
+            # fields above are the actuals; record_costs() re-syncs
+            # them from the ledger as its rollup.
+            await db.flush()
+            await record_costs(
+                db,
+                generation=gen,
+                provider="runway",
+                resource=f"runway video generation ({len(scenes)} scenes, {runway_model or 'gen4.5'})",
+                credits_planned=runway_credits_planned,
+                cost_usd_planned=runway_cost_usd(runway_credits_planned),
+                credits_actual=runway_credits,
+                cost_usd_actual=runway_cost,
+            )
+            await record_costs(
+                db,
+                generation=gen,
+                provider="elevenlabs",
+                resource=f"elevenlabs tts ({el_chars_planned} chars)",
+                credits_planned=el_chars_planned,
+                cost_usd_planned=elevenlabs_cost_usd(el_chars_planned),
+                credits_actual=el_chars,
+                cost_usd_actual=el_cost,
+            )
             await db.commit()
             await refresh_batch_progress(db, batch_id)
             print(f"[BATCH] {batch_id} [{position}] Done: {topic}")

@@ -36,7 +36,14 @@ from utils.voice_learning import analyze_user_voice, build_voice_prompt, should_
 from utils.hook_generator import generate_all_hook_variations
 from utils.site_settings import get_plan_limit
 from utils.character_manager import CharacterManager
-from utils.runwayml_client import RunwayMLClient
+from utils.runwayml_client import RUNWAY_CREDITS_PER_SECOND, RunwayMLClient
+from utils.cost import (
+    elevenlabs_chars_for,
+    elevenlabs_cost_usd,
+    record_costs,
+    runway_actual_credits,
+    runway_cost_usd,
+)
 from utils.video_pipeline import (
     parse_script,
     parse_clip_to_clip_structure,
@@ -488,6 +495,7 @@ class VideoPreviewRequest(BaseModel):
     uploaded_image_base64: Optional[str] = None
     scene_mode: str = "stock"  # ai | hybrid | auto | stock — controls credit estimation in preview
     image_provider: str = "pollinations"  # "pollinations" (free) | "gemini" (paid)
+    runway_model: str = "gen4.5"  # gen4.5 (12 cr/s) | gen4_turbo (5 cr/s) — drives the preview credit rate (Gate 5)
 
 
 class GenerateFromPreviewRequest(BaseModel):
@@ -1107,12 +1115,39 @@ async def generate_free_video(
     video_path = Path(render_result["video_path"])
     thumbnail_path = render_result.get("thumbnail_path")
 
-    runway_credits_used = round(sum(float(getattr(s, "credits_cost", 0.0) or 0.0) for s in scenes), 2)
-    if dry_run:
-        runway_credits_used = 0.0
-    elevenlabs_chars = 0 if dry_run else len(script_text or "")
-    runway_cost = runway_credits_used * 0.01
-    elevenlabs_cost = (elevenlabs_chars / 1000.0) * 0.30
+    # Gate 5 — cost integrity (all spend goes through record_costs(),
+    # utils/cost.py; the Generation columns are its rollup, never
+    # written directly):
+    #   * Runway planned = the pre-call estimate (scene credits_cost).
+    #     Runway ACTUAL = the credits of the scenes whose clip really
+    #     came from Runway — a scene that fell back to stock cost 0
+    #     even though its planned figure is nonzero. In dry-run the
+    #     actual is 0 by construction (scene_mode is forced to stock).
+    #   * ElevenLabs planned = the script length when ElevenLabs was
+    #     requested. ElevenLabs ACTUAL = the script length ONLY when
+    #     the voice that was actually delivered came from ElevenLabs —
+    #     free TTS (Edge/gTTS/pyttsx3/silent) records 0. The old code
+    #     billed len(script_text) for every non-dry-run generation,
+    #     including free-TTS ones.
+    runway_credits_planned = round(
+        sum(float(getattr(s, "credits_cost", 0.0) or 0.0) for s in scenes), 2
+    )
+    runway_credits_used = (
+        0.0 if dry_run else runway_actual_credits(scenes)
+    )
+    elevenlabs_chars_planned = elevenlabs_chars_for(
+        text=script_text, requested_provider=requested_tts_provider
+    )
+    elevenlabs_chars = elevenlabs_chars_for(
+        text=script_text,
+        requested_provider=requested_tts_provider,
+        actual_provider=getattr(tts_result, "provider", None)
+        if tts_result is not None
+        else None,
+        dry_run=dry_run,
+    )
+    runway_cost = runway_cost_usd(runway_credits_used)
+    elevenlabs_cost = elevenlabs_cost_usd(elevenlabs_chars)
     total_cost = round(runway_cost + elevenlabs_cost, 4)
 
     seo_metadata = None
@@ -1210,6 +1245,31 @@ async def generate_free_video(
         error_message=audio_warning,
     )
     db.add(generation)
+    # Gate 5: the ledger is the record of spend — flush for the id,
+    # record both providers (planned + actual), then commit once. The
+    # Generation cost fields above are the actuals; record_costs()
+    # re-syncs them from the ledger as its rollup.
+    await db.flush()
+    await record_costs(
+        db,
+        generation=generation,
+        provider="runway",
+        resource=f"runway video generation ({len(scenes)} scenes, {request.runway_model})",
+        credits_planned=runway_credits_planned,
+        cost_usd_planned=runway_cost_usd(runway_credits_planned),
+        credits_actual=runway_credits_used,
+        cost_usd_actual=runway_cost,
+    )
+    await record_costs(
+        db,
+        generation=generation,
+        provider="elevenlabs",
+        resource=f"elevenlabs tts ({elevenlabs_chars_planned} chars)",
+        credits_planned=elevenlabs_chars_planned,
+        cost_usd_planned=elevenlabs_cost_usd(elevenlabs_chars_planned),
+        credits_actual=elevenlabs_chars,
+        cost_usd_actual=elevenlabs_cost,
+    )
     await db.commit()
     await db.refresh(generation)
 
@@ -1710,8 +1770,13 @@ async def generate_video_preview(
 
         # In stock mode no runway credits are consumed and no character image is needed —
         # stock footage is chosen during full generation, not preview.
-        # gen4.5 costs 12 credits/sec; gen4_turbo costs 5 credits/sec
-        CREDITS_PER_SEC = 12  # gen4.5
+        # Gate 5: the rate comes from the REQUESTED model at its REAL
+        # rate (gen4.5 12 cr/s, gen4_turbo 5 cr/s — see
+        # utils.runwayml_client.RUNWAY_CREDITS_PER_SECOND). The old code
+        # hardcoded 12 for everything, overstating a turbo preview 2.4x.
+        credits_per_sec = RUNWAY_CREDITS_PER_SECOND.get(
+            (request.runway_model or "gen4.5"), 12
+        )
         if request.scene_mode == "stock":
             method = "stock"
             credits_cost = 0
@@ -1724,7 +1789,7 @@ async def generate_video_preview(
             }
         else:
             method = "image_to_video" if i == 0 else "extend"
-            credits_cost = scene_duration * CREDITS_PER_SEC
+            credits_cost = scene_duration * credits_per_sec
             image_result = await char_manager.get_character_image_result(
                 source=request.character_source if i == 0 else "generate",
                 scene_description=scene_description,
@@ -1754,8 +1819,20 @@ async def generate_video_preview(
             }
         )
 
-    total_credits = sum(int(s["credits_cost"]) for s in preview_scenes)
+    # Gate 5: total credits are summed exactly (a per-scene int() cast
+    # silently truncated fractional scene costs, e.g. 12.5 -> 12).
+    total_credits = round(
+        sum(float(s["credits_cost"]) for s in preview_scenes), 2
+    )
     elevenlabs_cost = (len(authoritative_script) / 1000.0) * 0.30
+    # Gate 5: can_afford compares credits to credits. The old formula
+    # subtracted usage_count — a count of GENERATIONS — from 750, a
+    # credit balance: subtracting a generation count from a credit
+    # balance is a unit error (a user with 100 past generations "lost"
+    # 100 credits they never spent). The budget is the Runway credit
+    # allowance (RUNWAYML_AVAILABLE_CREDITS, default 750) — the same
+    # budget /video/free already uses.
+    available_credits = float(os.getenv("RUNWAYML_AVAILABLE_CREDITS", "750"))
 
     return {
         "preview_id": str(uuid.uuid4()),
@@ -1763,11 +1840,12 @@ async def generate_video_preview(
         "character_profile": character_profile,
         "estimated_cost": {
             "credits": total_credits,
+            "credits_available": available_credits,
             "usd": round(total_credits * 0.01, 4),
             "elevenlabs_usd": round(elevenlabs_cost, 4),
             "total_usd": round((total_credits * 0.01) + elevenlabs_cost, 4),
         },
-        "can_afford": total_credits <= (750 - int(current_user.usage_count or 0)),
+        "can_afford": total_credits <= available_credits,
         "instructions": "Review scenes, edit text, reorder, then approve for generation.",
     }
 
@@ -2544,6 +2622,38 @@ async def generate_video_from_approved_preview(
             generation.video_scenes_json = json.dumps(scenes)
             generation.video_duration_seconds = int(sum(float(s.get("duration", 5) or 5) for s in scenes)) if scenes else None
             generation.error_message = diagnostic_reason
+            # Gate 5: a dry-run spends $0, and the ledger says so —
+            # planned is the preview's estimate, actual is 0.
+            dry_run_script = (script or "").strip() or " ".join(
+                str(s.get("subtitle") or s.get("source_text") or "").strip()
+                for s in scenes
+            ).strip()
+            dry_run_planned_credits = round(
+                sum(float(s.get("credits_cost", 0) or 0) for s in scenes), 2
+            )
+            dry_run_planned_chars = elevenlabs_chars_for(
+                text=dry_run_script, requested_provider=tts_provider
+            )
+            await record_costs(
+                session,
+                generation=generation,
+                provider="runway",
+                resource=f"runway video generation ({len(scenes)} scenes)",
+                credits_planned=dry_run_planned_credits,
+                cost_usd_planned=runway_cost_usd(dry_run_planned_credits),
+                credits_actual=0.0,
+                cost_usd_actual=0.0,
+            )
+            await record_costs(
+                session,
+                generation=generation,
+                provider="elevenlabs",
+                resource=f"elevenlabs tts ({dry_run_planned_chars} chars)",
+                credits_planned=dry_run_planned_chars,
+                cost_usd_planned=elevenlabs_cost_usd(dry_run_planned_chars),
+                credits_actual=0,
+                cost_usd_actual=0.0,
+            )
             await session.commit()
             _log_preview_render_diag(
                 event="dry_run_complete",
@@ -2570,6 +2680,7 @@ async def generate_video_from_approved_preview(
 
                 audio_path = None
                 audio_warning = None
+                tts_result = None  # Gate 5: the actual TTS provider (for honest billing)
                 if script_text:
                     if effective_dry_run:
                         await _upd(28, "Dry-run: skipping TTS.", "tts")
@@ -2782,9 +2893,47 @@ async def generate_video_from_approved_preview(
                 generation.video_thumbnail = stored_thumb_file
                 generation.video_duration_seconds = int(sum(float(s.get("duration", 5) or 5) for s in scenes))
                 generation.video_scenes_json = json.dumps(scenes)
+                # Gate 5 — cost integrity (all spend through record_costs()):
+                # stock footage burns 0 Runway credits; ElevenLabs bills
+                # ONLY when the voice that was actually delivered came
+                # from ElevenLabs. The old line billed len(script_text)
+                # whenever the REQUESTED provider was not "free" — so an
+                # ElevenLabs attempt that fell back to Edge TTS still
+                # billed full ElevenLabs chars.
+                stock_el_planned = elevenlabs_chars_for(
+                    text=script_text, requested_provider=tts_provider
+                )
+                stock_el_actual = elevenlabs_chars_for(
+                    text=script_text,
+                    requested_provider=tts_provider,
+                    actual_provider=getattr(tts_result, "provider", None)
+                    if tts_result is not None
+                    else None,
+                    dry_run=effective_dry_run,
+                )
                 generation.runway_credits_used = 0.0
-                generation.elevenlabs_credits_used = 0 if effective_dry_run or tts_provider == "free" else len(script_text or "")
-                generation.total_cost_usd = 0.0
+                generation.elevenlabs_credits_used = stock_el_actual
+                generation.total_cost_usd = elevenlabs_cost_usd(stock_el_actual)
+                await record_costs(
+                    session,
+                    generation=generation,
+                    provider="runway",
+                    resource=f"runway video generation ({len(scenes)} scenes, stock)",
+                    credits_planned=0.0,
+                    cost_usd_planned=0.0,
+                    credits_actual=0.0,
+                    cost_usd_actual=0.0,
+                )
+                await record_costs(
+                    session,
+                    generation=generation,
+                    provider="elevenlabs",
+                    resource=f"elevenlabs tts ({stock_el_planned} chars)",
+                    credits_planned=stock_el_planned,
+                    cost_usd_planned=elevenlabs_cost_usd(stock_el_planned),
+                    credits_actual=stock_el_actual,
+                    cost_usd_actual=elevenlabs_cost_usd(stock_el_actual),
+                )
                 generation.video_platform_meta_json = json.dumps(platform_meta) if platform_meta else None
                 generation.seo_title = (seo_metadata or {}).get("title") if isinstance(seo_metadata, dict) else None
                 generation.seo_description = (seo_metadata or {}).get("description") if isinstance(seo_metadata, dict) else None
@@ -2895,9 +3044,27 @@ async def generate_video_from_approved_preview(
             generation.video_run_id = task_ids[0] if task_ids else None
             generation.video_file = json.dumps(clips)
             generation.video_scenes_json = json.dumps(scenes)
-            generation.runway_credits_used = credits_used
-            generation.total_cost_usd = round(credits_used * 0.01, 4)
+            # Gate 5 — cost integrity: planned is the approved preview's
+            # estimate (scene credits_cost); actual is what Runway
+            # really charged (client-reported credits). The old code
+            # recorded only the actual and lost the estimate. No TTS
+            # runs on this path, so no ElevenLabs row is recorded.
+            runway_planned = round(
+                sum(float(s.get("credits_cost", 0) or 0) for s in scenes), 2
+            )
+            generation.runway_credits_used = round(credits_used, 2)
+            generation.total_cost_usd = runway_cost_usd(credits_used)
             generation.error_message = None
+            await record_costs(
+                session,
+                generation=generation,
+                provider="runway",
+                resource=f"runway video generation ({len(scenes)} scenes, gen4.5)",
+                credits_planned=runway_planned,
+                cost_usd_planned=runway_cost_usd(runway_planned),
+                credits_actual=credits_used,
+                cost_usd_actual=runway_cost_usd(credits_used),
+            )
             await session.commit()
             await _upd(100, "Video generation complete!", "done")
             _task_progress.pop(generation_id, None)  # clean up on success
@@ -3740,6 +3907,7 @@ async def _generate_single_video_background(batch_id: str, request: GenerateVide
             script_text = authoritative_script or f"{parts.hook} {parts.body} {parts.cta}"
 
             audio_path = None
+            tts_result = None  # Gate 5: the actual TTS provider (for honest billing)
             if dry_run:
                 print("[DRY-RUN] Skipping ElevenLabs TTS in background batch generation.")
             else:
@@ -3766,12 +3934,34 @@ async def _generate_single_video_background(batch_id: str, request: GenerateVide
                 asyncio.to_thread(assemble_video, scenes, run_id=run_id, audio_path=audio_path)
             )
 
-            runway_credits_used = round(sum(float(getattr(s, "credits_cost", 0.0) or 0.0) for s in scenes), 2)
-            if dry_run:
-                runway_credits_used = 0.0
-            elevenlabs_chars = 0 if dry_run else len(script_text or "")
-            runway_cost = runway_credits_used * 0.01
-            elevenlabs_cost = (elevenlabs_chars / 1000.0) * 0.30
+            # Gate 5 — cost integrity (see /video/free for the same
+            # reasoning): Runway actual is the credits of the scenes
+            # whose clip really came from Runway, not the planned
+            # estimate; ElevenLabs bills ONLY when the delivered voice
+            # actually came from ElevenLabs. The old code billed
+            # len(script_text) for every non-dry-run video, including
+            # free-TTS ones. This worker's request tries ElevenLabs
+            # first (GenerateVideoRequest.tts_provider defaults to
+            # "elevenlabs"), so the planned figure is the script length.
+            runway_credits_planned = round(
+                sum(float(getattr(s, "credits_cost", 0.0) or 0.0) for s in scenes), 2
+            )
+            runway_credits_used = (
+                0.0 if dry_run else runway_actual_credits(scenes)
+            )
+            elevenlabs_chars_planned = elevenlabs_chars_for(
+                text=script_text, requested_provider=request.tts_provider
+            )
+            elevenlabs_chars = elevenlabs_chars_for(
+                text=script_text,
+                requested_provider=request.tts_provider,
+                actual_provider=getattr(tts_result, "provider", None)
+                if tts_result is not None
+                else None,
+                dry_run=dry_run,
+            )
+            runway_cost = runway_cost_usd(runway_credits_used)
+            elevenlabs_cost = elevenlabs_cost_usd(elevenlabs_chars)
             total_cost = round(runway_cost + elevenlabs_cost, 4)
 
             seo_metadata = None
@@ -3798,6 +3988,30 @@ async def _generate_single_video_background(batch_id: str, request: GenerateVide
             placeholder.seo_tags = json.dumps((seo_metadata or {}).get("tags", [])) if isinstance(seo_metadata, dict) else None
             placeholder.seo_hashtags = json.dumps((seo_metadata or {}).get("hashtags", [])) if isinstance(seo_metadata, dict) else None
             placeholder.thumbnail_text = (seo_metadata or {}).get("thumbnail_text") if isinstance(seo_metadata, dict) else None
+
+            # Gate 5: the ledger is the record of spend (planned +
+            # actual); the placeholder cost fields above are the
+            # actuals, re-synced from the ledger by record_costs().
+            await record_costs(
+                session,
+                generation=placeholder,
+                provider="runway",
+                resource=f"runway video generation ({len(scenes)} scenes, {request.scene_mode or 'stock'})",
+                credits_planned=runway_credits_planned,
+                cost_usd_planned=runway_cost_usd(runway_credits_planned),
+                credits_actual=runway_credits_used,
+                cost_usd_actual=runway_cost,
+            )
+            await record_costs(
+                session,
+                generation=placeholder,
+                provider="elevenlabs",
+                resource=f"elevenlabs tts ({elevenlabs_chars_planned} chars)",
+                credits_planned=elevenlabs_chars_planned,
+                cost_usd_planned=elevenlabs_cost_usd(elevenlabs_chars_planned),
+                credits_actual=elevenlabs_chars,
+                cost_usd_actual=elevenlabs_cost,
+            )
 
             await session.commit()
         except Exception as exc:
