@@ -17,11 +17,15 @@ using the EXISTING pieces only:
   (``_render_info_card`` / ``_render_cta_card``);
 * local-image plates (Phase 3, Gate 5) — a scene routed to
   ``local-image`` carries the SDXL PNG in ``asset_ref``; the
-  worker upscales it 1024×1024 → 1080×1920 with ffmpeg lanczos
-  (Real-ESRGAN is Gate 6, conditional — lanczos is the baseline)
-  and builds the clip with the existing ``_image_to_mp4``
-  Pillow/ffmpeg plate path, not a new renderer. A missing image
-  file is a visible failure, never a silent re-search.
+  worker upscales it 1024×1024 → 1080×1920 and builds the clip
+  with the existing ``_image_to_mp4`` Pillow/ffmpeg plate path,
+  not a new renderer. The upscale is ffmpeg lanczos by default
+  (Phase 3, Gate 6 — Real-ESRGAN is CONDITIONAL and DORMANT: it
+  runs only when ``REALESRGAN_ENABLED=1`` AND the registry record
+  is ``adopted: true``; the bar is laptop-only and PENDING, so
+  lanczos is the live path — see ``utils/local_upscale.py``).
+  A missing image file is a visible failure, never a silent
+  re-search.
 * TTS — the production chain (``routes.voice_gen.generate_voice``);
 * assembly — the existing ``assemble_video`` (ffmpeg fast path,
   moviepy fallback);
@@ -109,6 +113,7 @@ from utils.render_guard import (
 from utils.runwayml_client import RunwayMLClient
 from utils.video_encoder import validate_output
 from utils.local_image import parse_sdxl_seed
+from utils.local_upscale import upscale_plate
 from utils.video_pipeline import (
     ScenePlan,
     _ffprobe_duration,
@@ -176,45 +181,25 @@ def _hero_plate_image(scene):
     return None
 
 
-def _upscale_plate_lanczos(src: Path, dst: Path) -> Path:
-    """Upscale a 1024×1024 SDXL plate to 1080×1920 with ffmpeg
-    lanczos (Phase 3, Gate 5 baseline — Real-ESRGAN is Gate 6,
-    conditional). Raises ``RuntimeError`` on failure: a broken
-    upscale is a visible render failure, never a silent fallback
-    to the un-upscaled plate."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(src),
-        "-vf",
-        "scale=1080:1920:flags=lanczos",
-        str(dst),
-    ]
-    result = subprocess.run(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
-    )
-    if result.returncode != 0 or not dst.is_file():
-        raise RuntimeError(
-            "ffmpeg lanczos upscale failed for "
-            f"{src}: {(result.stderr or '').strip()[-300:]}"
-        )
-    return dst
-
-
 def _build_local_image_clip(scene_plan, image_path: Path, run_id: str) -> str:
     """Build a scene clip from a generated SDXL plate (sync — the
-    caller runs it in a thread): lanczos-upscale to 1080×1920,
-    then the existing ``_image_to_mp4`` Pillow/ffmpeg plate path.
-    Returns the clip path. Raises ``RuntimeError`` (visible
-    failure) when the plate cannot be turned into a clip."""
+    caller runs it in a thread): upscale to 1080×1920, then the
+    existing ``_image_to_mp4`` Pillow/ffmpeg plate path. The upscale
+    step is ``utils.local_upscale.upscale_plate`` — ffmpeg lanczos
+    by default; Real-ESRGAN only when the tier is adopted (Gate 6,
+    dormant until the laptop bar passes). Returns the clip path.
+    Raises ``RuntimeError`` (visible failure) when the plate cannot
+    be turned into a clip."""
     duration = max(1.2, float(scene_plan.end - scene_plan.start))
     backend_dir = Path(__file__).resolve().parents[1]
     out_dir = backend_dir / "generated_videos" / run_id
     upscaled = out_dir / f"sdxl_{int(scene_plan.idx)}_upscaled.png"
     clip_path = out_dir / f"sdxl_{int(scene_plan.idx)}.mp4"
-    _upscale_plate_lanczos(image_path, upscaled)
+    _, method = upscale_plate(image_path, upscaled)
+    print(
+        f"[SHOTPLAN_RENDER] local-image scene {scene_plan.idx} "
+        f"upscale={method} ({image_path} -> {upscaled})"
+    )
     _image_to_mp4(upscaled, clip_path, duration)
     if not clip_path.is_file():
         raise RuntimeError(
@@ -672,7 +657,9 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             elif source == "local-image":
                 # Gate 5: the SDXL PNG was generated at route time
                 # and named by asset_ref. Upscale 1024x1024 ->
-                # 1080x1920 (ffmpeg lanczos) and build the clip on
+                # 1080x1920 via utils.local_upscale.upscale_plate
+                # (ffmpeg lanczos by default; Real-ESRGAN only when
+                # adopted — Gate 6, dormant) and build the clip on
                 # the existing plate path. A missing image file is
                 # a visible failure, never a silent re-search or a
                 # substitution.
