@@ -11,7 +11,8 @@ implementation (BatchJob row + one Generation row per video):
   * POST /api/generate/batch (advanced, in-memory before Gate 4) and
     POST /api/generate/video/batch (Generation rows only, total =
     attempted before Gate 4) now write the same durable BatchJob rows,
-    and the in-memory BATCH_JOBS dict is never populated;
+    and the in-memory BATCH_JOBS dict is deleted outright (separate
+    Gate 4 deletion commit);
   * /video/free acquires the render slot BEFORE burning TTS, and a
     second concurrent request gets 429 + Retry-After without any TTS.
 
@@ -346,11 +347,10 @@ async def test_killed_batch_reports_honestly_then_recovery_fails_it(
 @pytest.mark.asyncio
 async def test_advanced_batch_is_now_db_backed(scratch_db, monkeypatch):
     """The advanced batch endpoint writes a BatchJob row + Generation
-    rows, keeps the partial success when item 2 fails, and never touches
-    the in-memory BATCH_JOBS dict."""
+    rows, keeps the partial success when item 2 fails, and the old
+    in-memory BATCH_JOBS dict no longer exists."""
     from routes.advanced_video import router as adv_router
     import routes.advanced_video as adv_mod
-    from utils.batch_queue import BATCH_JOBS
 
     override_get_db, session_factory, owner_id, _ = scratch_db
     monkeypatch.setattr(adv_mod, "AsyncSessionLocal", session_factory)
@@ -392,9 +392,13 @@ async def test_advanced_batch_is_now_db_backed(scratch_db, monkeypatch):
     assert videos[1]["status"] == "failed"
     assert "advanced clip boom" in (videos[1]["error"] or "")
 
-    # The in-memory dict is no longer the source of truth — it is never
-    # populated at all.
-    assert BATCH_JOBS == {}
+    # The in-memory implementation is deleted (separate Gate 4 deletion
+    # commit): there is no BATCH_JOBS dict left to contradict the DB.
+    import utils.batch_queue as batch_queue_mod
+
+    assert not hasattr(batch_queue_mod, "BATCH_JOBS")
+    assert not hasattr(batch_queue_mod, "create_job")
+    assert not hasattr(batch_queue_mod, "run_job")
 
 
 # ── /api/generate/video/batch (Generation rows only before Gate 4) ───────────

@@ -1,8 +1,8 @@
-"""Batch queue — DB-backed helpers (Phase 1, Gate 4) + legacy in-memory queue.
+"""Batch queue — DB-backed helpers (Phase 1, Gate 4).
 
 Gate 4 unified the three batch systems on the DB-backed ``BatchJob`` table
-(see routes/batch_generation.py). The helpers in the first half of this
-module are the single shared implementation every batch route now uses:
+(see routes/batch_generation.py). The helpers in this module are the
+single shared implementation every batch route now uses:
 
 * ``create_batch_row`` — insert one ``BatchJob`` row (the batch's durable
   record: intended total, topics, owner, idempotency key).
@@ -13,6 +13,8 @@ module are the single shared implementation every batch route now uses:
   batch (``BatchJob.total_videos``), never the number attempted so far —
   that is what keeps a killed batch from looking complete.
 * ``mark_batch_processing`` / ``mark_batch_failed`` — status transitions.
+* ``batch_is_cancelled`` — workers check this before each item so a
+  cancelled batch stops instead of rendering the rest.
 
 Terminal-status rule (applied only by ``refresh_batch_progress``, once
 every item has been attempted, i.e. completed + failed >= total):
@@ -21,31 +23,18 @@ failed (with an honest error summary). A batch killed mid-flight never
 reaches this rule — it stays ``processing``/``queued`` until startup
 recovery (main.startup) marks it ``failed``.
 
-DEPRECATED — the in-memory implementation below (``BATCH_JOBS``,
-``create_job``, ``run_job``) is the LOSING implementation from the
-pre-Gate-4 era. It is no longer called by any route: it discards partial
-results on the first failure, records no user, and vanishes on restart.
-It is kept in this file ONLY until the separate Gate 4 deletion commit
-removes it (per the readiness report: no deletion in the same commit as
-the unification). Do not call it from new code.
+The pre-Gate-4 in-memory implementation (``BATCH_JOBS``, ``create_job``,
+``run_job``) was deleted in the separate Gate 4 deletion commit: it
+discarded partial results on the first failure, recorded no user, and
+vanished on restart. No route called it any more.
 """
 from __future__ import annotations
 
 import json
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional
 
 from sqlalchemy import select
-
-from utils.video_pipeline import (
-    parse_script,
-    build_scene_plan,
-    fetch_scene_clips,
-    assemble_video,
-    make_scene_response,
-    resolve_duration_seconds,
-)
 
 
 # ── DB-backed batch helpers (Gate 4 — the ONE batch implementation) ──────────
@@ -193,57 +182,3 @@ async def refresh_batch_progress(session, batch_id: str):
             batch.completed_at = datetime.utcnow()
     await session.commit()
     return batch
-
-
-# ── DEPRECATED in-memory queue (pre-Gate-4 losing implementation) ─────────────
-# Kept ONLY until the separate Gate 4 deletion commit removes it. No route
-# calls this code any more; it is not the source of truth for any status.
-
-BATCH_JOBS: Dict[str, Dict[str, object]] = {}
-
-
-def create_job(items: List[Dict[str, object]]) -> str:
-    job_id = f"batch_{uuid.uuid4().hex[:10]}"
-    BATCH_JOBS[job_id] = {
-        "status": "queued",
-        "items": items,
-        "results": [],
-        "error": None,
-    }
-    return job_id
-
-
-async def run_job(job_id: str) -> Dict[str, object]:
-    job = BATCH_JOBS.get(job_id)
-    if not job:
-        return {"status": "missing"}
-
-    job["status"] = "running"
-    results = []
-    try:
-        for item in job["items"]:
-            script = (item.get("script") or "").strip()
-            hook = item.get("hook")
-            body = item.get("body")
-            cta = item.get("cta")
-            duration = int(item.get("duration_seconds") or 12)
-
-            parts = parse_script(script, hook=hook, body=body, cta=cta)
-            duration_seconds = resolve_duration_seconds(parts, duration)
-            scenes = build_scene_plan(parts, duration_seconds=duration_seconds)
-            scenes = await fetch_scene_clips(scenes, run_id=job_id)
-            render = assemble_video(scenes, run_id=f"{job_id}_{len(results)+1}")
-            results.append({
-                "success": True,
-                "video_path": render.get("video_path"),
-                "subtitle_path": render.get("subtitle_path"),
-                "scenes": make_scene_response(scenes),
-            })
-
-        job["status"] = "done"
-        job["results"] = results
-    except Exception as exc:
-        job["status"] = "failed"
-        job["error"] = str(exc)
-
-    return job
