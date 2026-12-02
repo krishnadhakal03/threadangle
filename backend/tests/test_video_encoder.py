@@ -446,3 +446,193 @@ def test_image_to_mp4_unmocked_still_uses_libx264_on_this_vm(tmp_path):
     result = _image_to_mp4(png, out, duration=2.0)
     assert result == {"ffmpeg_success": True, "fallback_used": False}, result
     assert out.exists()
+
+
+# ── Worker wiring: a validation failure marks the plan failed ──────
+
+from database import Base  # noqa: E402
+from models import (  # noqa: E402
+    BatchJob,
+    Generation,
+    ShotPlan,
+    ShotScene,
+    User,
+)
+from utils import render_guard, shot_plan_render  # noqa: E402
+
+
+@pytest.fixture
+def _worker_db(tmp_path):
+    """Scratch SQLite DB with an owner user (same shape as the
+    Gate 6 render tests, trimmed to what this gate needs)."""
+    db_path = tmp_path / "gate4_render.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def _setup():
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with session_factory() as session:
+            owner = User(
+                email="krishna.dhakal03@gmail.com",
+                password_hash="hash",
+                plan="pro",
+            )
+            session.add(owner)
+            await session.commit()
+            await session.refresh(owner)
+            return owner.id
+
+    owner_id = asyncio.run(_setup())
+    yield session_factory, owner_id
+    asyncio.run(engine.dispose())
+
+
+@pytest.fixture(autouse=True)
+def _reset_render_guard_for_gate4(monkeypatch):
+    monkeypatch.setenv("MAX_CONCURRENT_VIDEO_RENDERS", "1")
+    render_guard.reset_render_guard_for_tests()
+    yield
+    render_guard.reset_render_guard_for_tests()
+
+
+def _seed_worker_plan(session_factory, owner_id, plan_id, clip):
+    batch_id = f"batch_{uuid.uuid4().hex[:12]}"
+
+    async def _run():
+        async with session_factory() as session:
+            session.add(
+                BatchJob(
+                    id=batch_id, user_id=owner_id, total_videos=1,
+                    status="queued",
+                )
+            )
+            generation = Generation(
+                user_id=owner_id, input_type="text",
+                input_content="chair-stand test", topic="chair-stand test",
+                status="processing", batch_id=batch_id,
+            )
+            session.add(generation)
+            await session.flush()
+            session.add(
+                ShotPlan(
+                    id=plan_id, generation_id=generation.id,
+                    user_id=owner_id, topic="chair-stand test",
+                    format="bodytruth-test", status="approved",
+                    planned_duration_s=6.0,
+                )
+            )
+            await session.flush()
+            for spec in [
+                {
+                    "idx": 0, "start_s": 0.0, "end_s": 3.0,
+                    "part": "hook",
+                    "narration_text": "Can you pass the chair-stand test?",
+                    "on_screen_text": "CAN YOU PASS?",
+                    "asset_source": "stock", "asset_ref": str(clip),
+                    "asset_status": "matched",
+                },
+                {
+                    "idx": 1, "start_s": 3.0, "end_s": 6.0,
+                    "part": "cta",
+                    "narration_text": "Try it now and tell us your count.",
+                    "on_screen_text": "YOUR TURN",
+                    "asset_source": "motion-plate", "asset_ref": None,
+                    "asset_status": "fallback-approved",
+                    "fallback_reason": "no stock clip matched",
+                },
+            ]:
+                session.add(
+                    ShotScene(
+                        shot_plan_id=plan_id,
+                        idx=spec["idx"],
+                        start_s=spec["start_s"], end_s=spec["end_s"],
+                        part=spec["part"],
+                        narration_text=spec["narration_text"],
+                        on_screen_text=spec["on_screen_text"],
+                        visual_description="test scene",
+                        keywords=json.dumps(["chair", "stand"]),
+                        energy="calm",
+                        asset_source=spec["asset_source"],
+                        asset_ref=spec["asset_ref"],
+                        asset_status=spec["asset_status"],
+                        fallback_reason=spec.get("fallback_reason"),
+                        visual_score=8,
+                        credits_cost=0.0,
+                    )
+                )
+            await session.commit()
+            return batch_id, generation.id
+
+    return asyncio.run(_run())
+
+
+def _worker_plan_row(session_factory, plan_id):
+    async def _run():
+        async with session_factory() as session:
+            return (
+                await session.execute(
+                    select(ShotPlan).where(ShotPlan.id == plan_id)
+                )
+            ).scalars().all()[0]
+
+    return asyncio.run(_run())
+
+
+def test_worker_marks_plan_failed_when_validation_fails(
+    _worker_db, tmp_path
+):
+    """Assembly succeeds, validation fails (mocked ffprobe reason)
+    -> the plan is marked failed with that reason on
+    ShotPlan.error_message, and the video is never marked done."""
+    session_factory, owner_id = _worker_db
+    clip = _make_scene_clip(tmp_path / "clip.mp4")
+    audio = _make_audio_fixture(tmp_path / "audio.mp3")
+    plan_id = f"plan-{uuid.uuid4().hex[:8]}"
+    _seed_worker_plan(session_factory, owner_id, plan_id, clip)
+    generated = BACKEND_DIR / "generated_videos"
+    before = (
+        {str(p) for p in generated.rglob("*")} if generated.exists() else set()
+    )
+    tts = MagicMock(
+        return_value=SimpleNamespace(
+            audio_file=str(audio), provider="fixture", audio_url=""
+        )
+    )
+    try:
+        with (
+            patch.object(shot_plan_render, "generate_voice", tts),
+            patch.object(
+                shot_plan_render,
+                "validate_output",
+                return_value={
+                    "ok": False,
+                    "reason": (
+                        "wrong resolution 1280x720, expected 1080x1920"
+                    ),
+                    "details": {},
+                },
+            ),
+        ):
+            result = asyncio.run(
+                shot_plan_render.run_shot_plan_render(
+                    plan_id, owner_id, session_factory=session_factory
+                )
+            )
+        assert result["status"] == "failed", result
+        assert "wrong resolution" in result["error"], result
+        plan = _worker_plan_row(session_factory, plan_id)
+        assert plan.status == "failed"
+        assert plan.error_message is not None
+        assert "wrong resolution 1280x720" in plan.error_message
+    finally:
+        if generated.exists():
+            for p in generated.rglob("*"):
+                if str(p) not in before and p.is_file():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass

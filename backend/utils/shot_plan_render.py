@@ -99,6 +99,7 @@ from utils.render_guard import (
     run_with_render_timeout,
 )
 from utils.runwayml_client import RunwayMLClient
+from utils.video_encoder import validate_output
 from utils.video_pipeline import (
     ScenePlan,
     _ffprobe_duration,
@@ -663,6 +664,26 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     select(Generation).where(Generation.id == generation_id)
                 )
             ).scalar_one()
+            # ── Gate 4: validate the assembled file BEFORE marking
+            # the plan done. A failure raises here — before any
+            # success is recorded — so the except below marks the
+            # plan failed with the ffprobe reason (via _fail, onto
+            # ShotPlan.error_message) — never a silently broken MP4
+            # marked done.
+            planned_s = plan.planned_duration_s or measured_s
+            validation = await asyncio.to_thread(
+                validate_output, video_path, planned_s
+            )
+            if not validation["ok"]:
+                raise RuntimeError(
+                    "Assembled video failed validation: "
+                    f"{validation['reason']}"
+                )
+            print(
+                f"[SHOTPLAN_RENDER] {plan_id} output validated "
+                f"({validation['details'].get('duration_s', 0):.2f}s, "
+                "1080x1920, audio present)"
+            )
             generation.status = "success"
             generation.video_file = video_path
             generation.video_thumbnail = render.get("thumbnail_path")
