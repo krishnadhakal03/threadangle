@@ -250,13 +250,14 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 3
+    assert report["current_version"] == 4
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
     ]
-    assert _user_version(db_path) == 3
+    assert _user_version(db_path) == 4
     # Schema still exactly matches models.py (names + types).
     model = _model_columns()
     actual = _db_columns(db_path)
@@ -264,14 +265,14 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
     # 0001 is a no-op on this snapshot (schema already matched), but
-    # 0002 genuinely adds columns and 0003 genuinely adds tables, so
-    # the dump MUST change — by exactly the 0002 + 0003 additions and
-    # nothing else: the CREATE TABLE lines for generations and
-    # batch_jobs are replaced by versions carrying the new columns,
-    # the two new CREATE TABLE lines (cost_ledger, job_events) appear,
-    # plus the six new CREATE [UNIQUE] INDEX lines (1 from 0002, 5
-    # from 0003). No row and no other table/index may differ
-    # (user_version is not part of the dump).
+    # 0002 genuinely adds columns and 0003 + 0004 genuinely add tables,
+    # so the dump MUST change — by exactly the 0002 + 0003 + 0004
+    # additions and nothing else: the CREATE TABLE lines for generations
+    # and batch_jobs are replaced by versions carrying the new columns,
+    # the three new CREATE TABLE lines (cost_ledger, job_events,
+    # hook_sets) appear, plus the nine new CREATE [UNIQUE] INDEX lines
+    # (1 from 0002, 5 from 0003, 3 from 0004). No row and no other
+    # table/index may differ (user_version is not part of the dump).
     after_lines = _dump_lines(db_path)
     removed = [line for line in before_lines if line not in after_lines]
     added = [line for line in after_lines if line not in before_lines]
@@ -281,7 +282,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         or line.startswith("CREATE TABLE batch_jobs")
         for line in removed
     )
-    assert len(added) == 10, added
+    assert len(added) == 14, added
     assert any(
         line.startswith("CREATE TABLE generations")
         and "progress_json" in line
@@ -303,6 +304,23 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         line.startswith("CREATE TABLE job_events")
         and "job_id" in line
         and "detail" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE TABLE hook_sets")
+        and "hooks_json" in line
+        and "picked_hook_idx" in line
+        and "generation_id" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_hook_sets_user_id" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_hook_sets_generation_id" in line
         for line in added
     )
     assert any(
@@ -336,11 +354,12 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 3
+    assert report["current_version"] == 4
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
     ]
     model = _model_columns()
     actual = _db_columns(db_path)
@@ -348,8 +367,9 @@ def test_0001_builds_fresh_db_matching_models(tmp_path):
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
     # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
-    # from 0002 + the 5 cost_ledger / job_events indexes from 0003.
-    assert len(_db_indexes(db_path)) == 24
+    # from 0002 + the 5 cost_ledger / job_events indexes from 0003 +
+    # the 3 hook_sets indexes from 0004.
+    assert len(_db_indexes(db_path)) == 27
 
 
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
@@ -363,7 +383,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 3
+    assert report["current_version"] == 4
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -410,16 +430,17 @@ def test_rerun_is_noop(tmp_path):
         "0001_baseline.sql",
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
     ]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 3
-    assert second["current_version"] == 3
+    assert second["previous_version"] == 4
+    assert second["current_version"] == 4
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 3
+    assert _user_version(db_path) == 4
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -578,8 +599,84 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert "migration 0001_baseline.sql applied" in result.stderr
     assert "migration 0002_job_persistence.sql applied" in result.stderr
     assert "migration 0003_cost_ledger.sql applied" in result.stderr
-    assert _user_version(db_path) == 3
+    assert "migration 0004_phase2_creative.sql applied" in result.stderr
+    assert _user_version(db_path) == 4
     assert sorted(_db_columns(db_path)) == sorted(_model_columns())
+
+
+def test_0004_hook_sets_round_trip(tmp_path):
+    """Gate 1: 0004 creates hook_sets; the ORM writes/reads a HookSet
+    (live set with a Generation anchor, and a dry-run set with a NULL
+    generation_id — the dry-run marker)."""
+    import json
+
+    db_path = tmp_path / "hooksets.db"
+    report = run_migrations(db_path)
+    assert report["current_version"] == 4
+    assert "0004_phase2_creative.sql" in report["applied"]
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import models
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    Session = sessionmaker(bind=engine)
+    hooks = [
+        {
+            "type": "test_dare",
+            "text": "Can you pass the chair-stand test?",
+            "why_it_works": "A direct dare.",
+            "scores": {"total": 10},
+        }
+    ]
+    with Session() as session:
+        user = models.User(email="gate1@example.com", password_hash="x")
+        session.add(user)
+        session.flush()
+        gen = models.Generation(
+            user_id=user.id,
+            input_type="text",
+            input_content="chair-stand test",
+            topic="chair-stand test",
+            status="success",
+        )
+        session.add(gen)
+        session.flush()
+        live = models.HookSet(
+            id="hookset-live",
+            user_id=user.id,
+            generation_id=gen.id,
+            topic="chair-stand test",
+            hooks_json=json.dumps(hooks),
+        )
+        dry = models.HookSet(
+            id="hookset-dry",
+            user_id=user.id,
+            generation_id=None,
+            topic="wall sit",
+            hooks_json=json.dumps(hooks),
+        )
+        session.add(live)
+        session.add(dry)
+        session.commit()
+        gen_id = gen.id
+    engine.dispose()
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT id, generation_id, picked_hook_idx FROM hook_sets "
+            "ORDER BY id"
+        ).fetchall()
+        assert rows == [("hookset-dry", None, None), ("hookset-live", gen_id, None)]
+        assert json.loads(
+            conn.execute(
+                "SELECT hooks_json FROM hook_sets WHERE id='hookset-live'"
+            ).fetchone()[0]
+        )[0]["scores"]["total"] == 10
+    finally:
+        conn.close()
 
 
 def test_boot_fails_loudly_on_bad_migration(tmp_path, monkeypatch):

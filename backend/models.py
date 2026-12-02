@@ -313,3 +313,36 @@ class JobEvents(Base):
     __table_args__ = (
         Index("ix_job_events_job_created", "job_id", "created_at"),
     )
+
+
+class HookSet(Base):
+    """One set of 5 scored hooks for a BodyTruth topic (Phase 2, Gate 1).
+
+    Created by POST /api/creative/hooks. ``hooks_json`` is a JSON list
+    of the 5 hook dicts (``type``, ``text``, ``why_it_works``,
+    ``scores`` with the per-dimension breakdown + total), in archetype
+    order. ``picked_hook_idx`` is NULL until the user picks (or edits
+    and picks) one — the pick is recorded here and flows into the
+    script planner (Gate 2).
+
+    ``generation_id`` is the minimal Generation row created as the
+    cost-ledger anchor for the one Haiku call (``record_costs()``
+    needs a Generation); it is NULL for dry-run sets, which spend $0
+    and write no ledger row. It is NOT the render's Generation — a
+    render creates its own row later (Gate 4), and this column is
+    left pointing at the hook call's anchor.
+    """
+    __tablename__ = "hook_sets"
+
+    id = Column(String, primary_key=True, index=True)   # uuid
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    generation_id = Column(Integer, ForeignKey("generations.id"), nullable=True)
+    topic = Column(String, nullable=False)
+    hooks_json = Column(Text, nullable=False)  # JSON list of 5 scored hooks
+    picked_hook_idx = Column(Integer, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_hook_sets_user_id", "user_id"),
+        Index("ix_hook_sets_generation_id", "generation_id"),
+    )
