@@ -92,7 +92,11 @@ from database import AsyncSessionLocal
 from models import Generation, ShotPlan, ShotScene
 from routes.voice_gen import VoiceGenRequest, generate_voice
 from utils.ai_video import fetch_runwayml_clip
-from utils.asset_router import record_hero_clip_event, record_local_image_event
+from utils.asset_router import (
+    record_hero_clip_event,
+    record_local_image_event,
+    record_local_video_event,
+)
 from utils.batch_queue import (
     batch_is_cancelled,
     refresh_batch_progress,
@@ -114,6 +118,7 @@ from utils.runwayml_client import RunwayMLClient
 from utils.video_encoder import validate_output
 from utils.local_image import parse_sdxl_seed
 from utils.local_upscale import upscale_plate
+from utils.local_video import parse_wan_seed
 from utils.video_pipeline import (
     ScenePlan,
     _ffprobe_duration,
@@ -207,6 +212,35 @@ def _build_local_image_clip(scene_plan, image_path: Path, run_id: str) -> str:
             f"no clip from {image_path}"
         )
     return str(clip_path)
+
+
+def _build_local_video_clip(scene_plan, clip_path: Path, run_id: str) -> str:
+    """Build a scene clip from a generated Wan clip (sync — the
+    caller runs it in a thread): upscale the 480p clip to
+    1080×1920, then return the upscaled clip path. The upscale is
+    ``utils.local_video.upscale_clip_lanczos`` — ffmpeg lanczos,
+    the video analogue of the Gate 6 plate seam (per-frame
+    Real-ESRGAN would itself trip the kill condition — see the
+    §Wan-decision note). The clip is already an MP4, so no plate
+    renderer runs. Returns the clip path. Raises ``RuntimeError``
+    (visible failure) when the clip cannot be turned into a
+    1080×1920 clip."""
+    from utils.local_video import upscale_clip_lanczos
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    out_dir = backend_dir / "generated_videos" / run_id
+    upscaled = out_dir / f"wan_{int(scene_plan.idx)}_upscaled.mp4"
+    upscale_clip_lanczos(clip_path, upscaled)
+    print(
+        f"[SHOTPLAN_RENDER] local-video scene {scene_plan.idx} "
+        f"upscale=lanczos ({clip_path} -> {upscaled})"
+    )
+    if not upscaled.is_file():
+        raise RuntimeError(
+            f"local-video clip for scene {scene_plan.idx} produced "
+            f"no clip from {clip_path}"
+        )
+    return str(upscaled)
 
 
 def _generate_hero_clip(scene, run_id: str) -> tuple[str, float, str]:
@@ -309,6 +343,28 @@ async def _record_local_image(factory, batch_id, plan_id, scene_idx, image_path)
     except Exception as exc:  # noqa: BLE001 — audit must not fail render
         print(
             f"[SHOTPLAN_RENDER] local-image audit event failed for "
+            f"scene {scene_idx}: {exc}"
+        )
+
+
+async def _record_local_video(factory, batch_id, plan_id, scene_idx, clip_path) -> None:
+    """Record a rendered local-video clip in ``job_events`` (audit
+    trail: which file was used, and its seed — parsed from the
+    filename, where the router recorded it). Never raises — a lost
+    audit row must not fail the render."""
+    try:
+        async with factory() as db:
+            await record_local_video_event(
+                db,
+                job_id=batch_id or plan_id,
+                scene_idx=int(scene_idx),
+                clip_path=str(clip_path),
+                seed=parse_wan_seed(clip_path),
+            )
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 — audit must not fail render
+        print(
+            f"[SHOTPLAN_RENDER] local-video audit event failed for "
             f"scene {scene_idx}: {exc}"
         )
 
@@ -673,6 +729,27 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     _build_local_image_clip, scene_plan, Path(ref), run_id
                 )
                 await _record_local_image(
+                    factory, batch_id, plan_id, int(s.idx), ref
+                )
+            elif source == "local-video":
+                # Gate 8: the Wan MP4 was generated at route time
+                # and named by asset_ref. Upscale 480p -> 1080x1920
+                # via utils.local_video.upscale_clip_lanczos
+                # (ffmpeg lanczos; per-frame Real-ESRGAN is out of
+                # scope — see the §Wan-decision note) and stitch
+                # the upscaled clip as a normal scene clip. A
+                # missing clip file is a visible failure, never a
+                # silent re-search or a substitution.
+                ref = (s.asset_ref or "").strip()
+                if not ref or not Path(ref).is_file():
+                    raise RuntimeError(
+                        f"Local video for scene {s.idx} is missing: "
+                        f"{ref or '(no asset_ref)'}"
+                    )
+                scene_plan.clip_path = await asyncio.to_thread(
+                    _build_local_video_clip, scene_plan, Path(ref), run_id
+                )
+                await _record_local_video(
                     factory, batch_id, plan_id, int(s.idx), ref
                 )
             elif source == "runway":

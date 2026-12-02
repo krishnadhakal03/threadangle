@@ -2892,7 +2892,7 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
 
     import traceback
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        sem = asyncio.Semaphore(1 if mode == "stock" else 4)
+        sem = asyncio.Semaphore(1 if mode in ("stock", "local_video") else 4)
         used_clips: set = set()  # Track used clips to avoid duplicates (Batch 2A)
         recent_visual_profiles: List[dict] = []
         # NOTE: No cross-scene clip reuse fallbacks. If a scene cannot find a match, we fail.
@@ -2926,6 +2926,55 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
             nonlocal ai_used
             async with sem:
                 duration = max(1.6, scene.end - scene.start)
+                # --- Local-video path (Phase 3, Gate 8) ---
+                # mode="local_video": a scene routed to local-video
+                # generates its clip here instead of fetching stock
+                # or calling Runway. Only short scenes (<= 5s) are
+                # generated — a longer scene falls through to the
+                # stock path below. A failed or refused generation
+                # also falls through to stock (logged), never a
+                # crash: the router already falls back to the
+                # motion-plate proposal for the same failure, and
+                # this fetch must always reach a decision per scene.
+                if mode == "local_video" and (
+                    getattr(scene, "asset_source", "") or ""
+                ) == "local-video":
+                    from utils import local_video
+
+                    scene_duration = max(1.0, scene.end - scene.start)
+                    if scene_duration <= local_video.MAX_SCENE_DURATION_S:
+                        try:
+                            prompt = (
+                                scene.visual_description
+                                or scene.subtitle
+                                or "cinematic animation"
+                            )
+                            clip = await asyncio.to_thread(
+                                local_video.generate_video,
+                                prompt,
+                                scene_idx=int(scene.idx),
+                                run_id=run_id,
+                            )
+                            local_video.validate_clip(clip)
+                            scene.clip_path = str(clip)
+                            print(
+                                f"[LOCAL_VIDEO] Wan clip generated for "
+                                f"scene {scene.idx}"
+                            )
+                            return
+                        except Exception as e:
+                            print(
+                                f"[LOCAL_VIDEO] generation failed for scene "
+                                f"{scene.idx}: {e} (falling back to stock)"
+                            )
+                            traceback.print_exc()
+                    else:
+                        print(
+                            f"[LOCAL_VIDEO] scene {scene.idx} is "
+                            f"{scene_duration:.1f}s — over the "
+                            f"{local_video.MAX_SCENE_DURATION_S:.0f}s "
+                            "cap, falling back to stock"
+                        )
                 ai_out_path = RAW_DIR / f"{run_id}_scene_{scene.idx}_ai.mp4"
                 stock_out_path = RAW_DIR / f"{run_id}_scene_{scene.idx}_stock.mp4"
                 # --- AI Animation path ---
