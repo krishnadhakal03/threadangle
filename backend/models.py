@@ -381,6 +381,10 @@ class ShotPlan(Base):
     evidence_json = Column(Text, nullable=True)  # JSON: Gate 3 evidence list
     planned_duration_s = Column(Float, nullable=True)
     measured_duration_s = Column(Float, nullable=True)
+    # Phase 3, Gate 1 (migration 0005): a failed render's reason lives
+    # on the plan object itself (nullable text) so the UI can show it
+    # without joining Generation / BatchJob / job_events.
+    error_message = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

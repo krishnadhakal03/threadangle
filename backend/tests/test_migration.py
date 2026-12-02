@@ -2,8 +2,8 @@
 
 Covers backend/migrations/runner.py + 0001_baseline.sql,
 0002_job_persistence.sql (Gate 4) and 0003_cost_ledger.sql (Gate 5):
-  * 0001 + 0002 + 0003 apply to a copy of the Phase 0 baseline snapshot
-    (schema still exactly matches models.py, user_version becomes 3);
+  * 0001–0005 apply to a copy of the Phase 0 baseline snapshot
+    (schema still exactly matches models.py, user_version becomes 5);
   * 0001 builds a fresh empty DB whose schema matches models.py;
   * an old-schema copy (columns dropped) gains exactly the missing columns;
   * re-running the runner is a no-op;
@@ -250,14 +250,15 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 4
+    assert report["current_version"] == 5
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
     ]
-    assert _user_version(db_path) == 4
+    assert _user_version(db_path) == 5
     # Schema still exactly matches models.py (names + types).
     model = _model_columns()
     actual = _db_columns(db_path)
@@ -388,12 +389,13 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 4
+    assert report["current_version"] == 5
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
     ]
     model = _model_columns()
     actual = _db_columns(db_path)
@@ -418,7 +420,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 4
+    assert report["current_version"] == 5
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -466,16 +468,17 @@ def test_rerun_is_noop(tmp_path):
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
     ]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 4
-    assert second["current_version"] == 4
+    assert second["previous_version"] == 5
+    assert second["current_version"] == 5
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 4
+    assert _user_version(db_path) == 5
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -635,7 +638,8 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert "migration 0002_job_persistence.sql applied" in result.stderr
     assert "migration 0003_cost_ledger.sql applied" in result.stderr
     assert "migration 0004_phase2_creative.sql applied" in result.stderr
-    assert _user_version(db_path) == 4
+    assert "migration 0005_phase2_followups.sql applied" in result.stderr
+    assert _user_version(db_path) == 5
     assert sorted(_db_columns(db_path)) == sorted(_model_columns())
 
 
@@ -647,7 +651,7 @@ def test_0004_hook_sets_round_trip(tmp_path):
 
     db_path = tmp_path / "hooksets.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 4
+    assert report["current_version"] == 5
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine
@@ -720,7 +724,7 @@ def test_0004_shot_plan_round_trip(tmp_path):
     unmatched, approved/user_edited False) and reads them back."""
     db_path = tmp_path / "shotplans.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 4
+    assert report["current_version"] == 5
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine
