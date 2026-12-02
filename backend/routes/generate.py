@@ -7,6 +7,7 @@ import uuid
 import io
 import base64
 import re
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -15,7 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Body, BackgroundTasks, File, Form, Header, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -4311,3 +4312,112 @@ async def download_generated_thumbnail(
 
     media_type = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
     return FileResponse(path=str(file_path), media_type=media_type, filename=filename)
+
+
+def _resolve_generated_file(value: str | None) -> Path | None:
+    """Resolve a stored video/thumbnail path under generated_root().
+
+    Same containment rule as the single-file download endpoints:
+    the resolved path must stay under the generated root. Returns
+    None for an empty value, a path that escapes the root, or a
+    missing file.
+    """
+    if not value:
+        return None
+    generated_root_path = generated_root()
+    try:
+        candidate = Path(str(value))
+        file_path = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (generated_root_path / candidate).resolve()
+        )
+    except Exception:
+        return None
+    if generated_root_path.resolve() not in file_path.parents:
+        return None
+    if not file_path.exists() or not file_path.is_file():
+        return None
+    return file_path
+
+
+@router.get("/video/{generation_id}/export-bundle")
+async def download_export_bundle(
+    generation_id: int,
+    current_user: User = Depends(require_full_access_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Phase 4, Gate 2 — one-download export bundle (read-only).
+
+    Returns a zip of MP4 + thumbnail + metadata JSON for one
+    generation. This endpoint did NOT exist before Gate 2: the old
+    mapping claimed Phase 2 delivered "MP4 + thumbnail + metadata,
+    one download", but only the three separate downloads existed
+    (``/video/download``, ``/video/thumbnail``, and the metadata in
+    ``/video/history/{id}``) — no single-download bundle. Verified
+    by grep before building; see the Gate 2 report.
+
+    Unlike ``/video/download``, this does NOT require
+    ``input_type == "video"``: shot-plan renders store
+    ``input_type == "text"`` with a ``video_file`` set, and the
+    bundle is the one download for those generations too. It does
+    require a finished generation (``success`` / ``completed``)
+    with a video file on disk. A missing thumbnail is omitted
+    from the zip (and noted in metadata.json) rather than failing
+    the whole bundle — the video is the bundle; the thumbnail is
+    an extra. Anything else missing is a 404.
+    """
+    row = await db.execute(
+        select(Generation).where(
+            and_(
+                Generation.user_id == current_user.id,
+                Generation.id == generation_id,
+                Generation.status.in_(["success", "completed"]),
+            )
+        )
+    )
+    generation = row.scalar_one_or_none()
+    if not generation or not generation.video_file:
+        raise HTTPException(status_code=404, detail="Video not found.")
+
+    video_path = _resolve_generated_file(generation.video_file)
+    if video_path is None:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    thumbnail_path = _resolve_generated_file(generation.video_thumbnail)
+
+    metadata = {
+        "generation_id": generation.id,
+        "topic": generation.topic,
+        "status": generation.status,
+        "input_type": generation.input_type,
+        "video_duration_seconds": generation.video_duration_seconds,
+        "video_file": video_path.name,
+        "thumbnail_included": thumbnail_path is not None,
+        "total_cost_usd": generation.total_cost_usd,
+        "runway_credits_used": generation.runway_credits_used,
+        "elevenlabs_credits_used": generation.elevenlabs_credits_used,
+        "created_at": (
+            generation.created_at.isoformat()
+            if generation.created_at is not None
+            else None
+        ),
+    }
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(video_path, arcname=video_path.name)
+        if thumbnail_path is not None:
+            zf.write(thumbnail_path, arcname=thumbnail_path.name)
+        zf.writestr(
+            "metadata.json",
+            json.dumps(metadata, indent=2, sort_keys=True),
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="threadangle-{generation.id}-bundle.zip"'
+            )
+        },
+    )
