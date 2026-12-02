@@ -22,11 +22,117 @@ from utils.voice_learning import analyze_user_voice, build_voice_prompt
 from utils.hook_generator import generate_all_hook_variations, extract_current_hook
 from datetime import date, time, datetime
 import json
+from unittest.mock import patch, MagicMock
+
+# ── Gate 6 isolation ──────────────────────────────────────────────────────
+# This file used to hit the LIVE backend/threadangle.db (DATABASE_URL from
+# the environment, defaulting to ./threadangle.db) and the real network
+# (YouTube transcripts, Claude voice analysis). It now runs entirely
+# offline against its own temp SQLite DB:
+#   * DATABASE_URL is forced to a temp file created here, before the
+#     engine below is built — never the live DB.
+#   * get_youtube_transcript is replaced with a fake (extract_video_id
+#     is pure regex and stays real).
+#   * analyze_user_voice's Claude call is mocked inside
+#     test_voice_learning (see _mocked_voice_client).
+#   * Dummy env vars for the email / security checks (they only assert
+#     presence, they never send anything).
+import tempfile
+
+_GATE6_TMPDIR = tempfile.mkdtemp(prefix="gate6_all_features_")
+_GATE6_DB_PATH = os.path.join(_GATE6_TMPDIR, "test_all_features.db")
+os.environ["DATABASE_URL"] = f"sqlite:///{_GATE6_DB_PATH}"
+os.environ.setdefault("ZOHO_EMAIL", "test@example.test")
+os.environ.setdefault("ZOHO_PASSWORD", "test-dummy")
+os.environ.setdefault("STRIPE_SECRET_KEY", "sk_test_dummy")
+os.environ.setdefault("STRIPE_WEBHOOK_SECRET", "whsec_test_dummy")
+os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+# Gate 6: offline fake — the real get_youtube_transcript fetches YouTube
+# over the network. The video-ID extraction below it stays real.
+def _fake_get_youtube_transcript(url, max_words=500):
+    return ("This is a fake transcript created for offline testing. " * 20, None)
+
+get_youtube_transcript = _fake_get_youtube_transcript
+
+# Gate 6: canned Claude voice-profile response for test_voice_learning.
+# analyze_user_voice builds an anthropic client inside the function, so
+# the mock patches the class in utils.voice_learning's namespace.
+_CANNED_VOICE_PROFILE = {
+    "sentence_style": "medium",
+    "sentence_complexity": "compound",
+    "vocabulary_level": "conversational",
+    "primary_tone": "confident",
+    "confidence_level": "balanced",
+    "opening_style": "bold statement",
+    "structure_pattern": "problem-solution",
+    "closing_style": "call-to-action",
+    "personal_voice": "second_person",
+    "question_frequency": "occasional",
+    "signature_phrases": ["here is the thing", "most founders miss this"],
+    "unique_patterns": ["numbered lessons"],
+    "example_opening": "Most founders waste months building the wrong product.",
+    "example_closing": "Follow for more lessons like this.",
+}
+
+
+def _mocked_voice_client():
+    mock_client = MagicMock()
+    mock_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text=json.dumps(_CANNED_VOICE_PROFILE))]
+    )
+    return mock_client
 
 # Create synchronous database connection for testing
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./threadangle.db").replace("sqlite+aiosqlite", "sqlite")
 sync_engine = create_engine(DATABASE_URL, echo=False)
 TestSessionLocal = sessionmaker(bind=sync_engine)
+
+# Gate 6: build the schema in the isolated temp DB and seed the rows the
+# checks need (one user + 3 successful generations), so the checks run
+# against real rows instead of skipping on an empty DB.
+Base.metadata.create_all(sync_engine)
+
+
+def _seed_gate6_data():
+    db = TestSessionLocal()
+    try:
+        if db.query(User).first():
+            return
+        user = User(
+            email="features@example.test",
+            password_hash="hash",
+            plan="free",
+            successful_generations_count=3,
+        )
+        db.add(user)
+        db.flush()
+        sample_tw = (
+            "Most founders waste months building the wrong product. "
+            "Talk to users before writing code, validate the painful problem first, "
+            "and ship the smallest thing that solves it for one person."
+        )
+        sample_li = (
+            "After three failed startups I learned the same lesson every time: "
+            "the product is not the idea, it is the distribution and the habit. "
+            "Here is the exact checklist I use before writing a single line of code."
+        )
+        for i in range(3):
+            db.add(Generation(
+                user_id=user.id,
+                input_type="text",
+                input_content=f"Seed generation {i} for offline feature tests.",
+                status="success",
+                twitter_output=sample_tw,
+                linkedin_output=sample_li,
+            ))
+        db.commit()
+    finally:
+        db.close()
+
+
+_seed_gate6_data()
 
 def print_test_header(test_name):
     print("\n" + "="*70)
@@ -47,7 +153,7 @@ def print_warning(message):
 # TEST 1: Database Schema Verification
 # ═══════════════════════════════════════════════════════════════
 
-def test_database_schema():
+def _check_database_schema():
     print_test_header("Database Schema Verification")
     
     db = TestSessionLocal()
@@ -108,7 +214,7 @@ def test_database_schema():
 # TEST 2: YouTube Transcript Extraction
 # ═══════════════════════════════════════════════════════════════
 
-def test_youtube_features():
+def _check_youtube_features():
     print_test_header("YouTube Transcript Extraction")
     
     test_urls = [
@@ -157,7 +263,7 @@ def test_youtube_features():
 # TEST 3: Voice Learning System
 # ═══════════════════════════════════════════════════════════════
 
-def test_voice_learning():
+def _check_voice_learning():
     print_test_header("Voice Learning System")
     
     db = TestSessionLocal()
@@ -185,7 +291,13 @@ def test_voice_learning():
         
         # Test voice analysis
         print("\n🎤 Testing voice analysis...")
-        voice_profile = analyze_user_voice(gens)
+        # Gate 6: analyze_user_voice calls Claude live — mock the client
+        # so this runs offline against the canned profile above.
+        with patch(
+            "utils.voice_learning.anthropic.Anthropic",
+            return_value=_mocked_voice_client(),
+        ):
+            voice_profile = analyze_user_voice(gens)
         
         if voice_profile:
             print_success("Voice profile generated successfully")
@@ -225,7 +337,7 @@ def test_voice_learning():
 # TEST 4: Hook Generation
 # ═══════════════════════════════════════════════════════════════
 
-def test_hook_generation():
+def _check_hook_generation():
     print_test_header("Hook Variations Generation")
     
     test_content = "Most founders waste months building the wrong product. Here's what I learned after three failed startups: talk to users before writing code."
@@ -255,7 +367,7 @@ def test_hook_generation():
 # TEST 5: Email System
 # ═══════════════════════════════════════════════════════════════
 
-def test_email_system():
+def _check_email_system():
     print_test_header("Email Notification System")
     
     # Note: This won't actually send emails unless you want it to
@@ -299,7 +411,7 @@ def test_email_system():
 # TEST 6: Calendar & Scheduling
 # ═══════════════════════════════════════════════════════════════
 
-def test_calendar_scheduling():
+def _check_calendar_scheduling():
     print_test_header("Calendar & Scheduling System")
     
     db = TestSessionLocal()
@@ -352,7 +464,7 @@ def test_calendar_scheduling():
 # TEST 7: Performance & Security Checks
 # ═══════════════════════════════════════════════════════════════
 
-def test_performance_security():
+def _check_performance_security():
     print_test_header("Performance & Security Checks")
     
     import os
@@ -391,7 +503,8 @@ def test_performance_security():
         print_success("DEBUG mode is OFF")
     
     # Check database file permissions (if SQLite)
-    db_path = "threadangle.db"
+    # Gate 6: point at the isolated temp DB, never the live DB file.
+    db_path = _GATE6_DB_PATH
     if os.path.exists(db_path):
         print_success("Database file exists")
         
@@ -404,6 +517,40 @@ def test_performance_security():
     return True
 
 
+
+# ── Gate 6: pytest wrappers ───────────────────────────────────────────────
+# The _check_* bodies above return True/False (legacy manual-runner
+# style). pytest ignores return values, so each wrapper asserts the
+# outcome — a failing check is now a failing test, not a silent pass.
+
+def test_database_schema():
+    assert _check_database_schema()
+
+
+def test_youtube_features():
+    assert _check_youtube_features()
+
+
+def test_voice_learning():
+    assert _check_voice_learning()
+
+
+def test_hook_generation():
+    assert _check_hook_generation()
+
+
+def test_email_system():
+    assert _check_email_system()
+
+
+def test_calendar_scheduling():
+    assert _check_calendar_scheduling()
+
+
+def test_performance_security():
+    assert _check_performance_security()
+
+
 # ═══════════════════════════════════════════════════════════════
 # RUN ALL TESTS
 # ═══════════════════════════════════════════════════════════════
@@ -414,13 +561,13 @@ def run_all_tests():
     print("╚" + "═"*68 + "╝")
     
     tests = [
-        ("Database Schema", test_database_schema),
-        ("YouTube Features", test_youtube_features),
-        ("Voice Learning", test_voice_learning),
-        ("Hook Generation", test_hook_generation),
-        ("Email System", test_email_system),
-        ("Calendar & Scheduling", test_calendar_scheduling),
-        ("Performance & Security", test_performance_security),
+        ("Database Schema", _check_database_schema),
+        ("YouTube Features", _check_youtube_features),
+        ("Voice Learning", _check_voice_learning),
+        ("Hook Generation", _check_hook_generation),
+        ("Email System", _check_email_system),
+        ("Calendar & Scheduling", _check_calendar_scheduling),
+        ("Performance & Security", _check_performance_security),
     ]
     
     results = {}

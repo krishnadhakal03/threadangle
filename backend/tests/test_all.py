@@ -40,6 +40,53 @@ async def override_get_db():
 
 app.dependency_overrides[get_db] = override_get_db
 
+# ── Gate 6 fixes to the generate/payment tests ─────────────────────────────
+# (a) The four generate tests patched `utils.ai.AsyncAnthropic` — a name
+# that never existed in that module. utils/ai.py uses the SYNC client
+# (`client = anthropic.Anthropic(...)`; the installed anthropic 0.17.0
+# DOES export AsyncAnthropic, but this codebase never uses it), so
+# @patch raised AttributeError. The tests now patch the seam the code
+# actually calls: `utils.ai.client` — and `utils.hook_generator.client`,
+# which run_generate calls for hook variations. messages.create is a
+# SYNC call, so the mocks are plain MagicMocks, not AsyncMocks.
+# (b) run_generate rejects text input shorter than 50 chars BEFORE any
+# AI call, so the old one-word contents ("test", "t") could never reach
+# the mocked Claude path; the tests now post realistic >=50-char input.
+# (c) The free-plan generation limit is 5 (utils/site_settings
+# defaults) and the route refuses with 429, not 403 — the limit test
+# now does 5 successful generations and expects 429 on the 6th.
+_LONG_TEXT = (
+    "Most founders waste months building the wrong product before talking "
+    "to a single user. Here is what three failed startups taught me about "
+    "validation, distribution, and shipping the smallest useful thing."
+)
+
+
+def _canned_voice_client():
+    """Mock Claude client for the voice-learning trigger (fires on the
+    3rd successful generation): returns a valid voice profile so the
+    path completes offline instead of calling Claude live."""
+    mock_client = MagicMock()
+    mock_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text=json.dumps({
+            "sentence_style": "medium",
+            "sentence_complexity": "compound",
+            "vocabulary_level": "conversational",
+            "primary_tone": "confident",
+            "confidence_level": "balanced",
+            "opening_style": "bold statement",
+            "structure_pattern": "problem-solution",
+            "closing_style": "call-to-action",
+            "personal_voice": "second_person",
+            "question_frequency": "occasional",
+            "signature_phrases": ["here is the thing"],
+            "unique_patterns": ["numbered lessons"],
+            "example_opening": "Most founders waste months building the wrong product.",
+            "example_closing": "Follow for more lessons like this.",
+        }))]
+    )
+    return mock_client
+
 @pytest.fixture(scope="function", autouse=True)
 async def setup_db():
     async with engine.begin() as conn:
@@ -102,31 +149,34 @@ async def test_get_me_invalid_token(client):
 
 # --- GENERATE TESTS ---
 
-@patch("utils.ai.AsyncAnthropic")
-async def test_generate_text_success(mock_anthropic, client):
-    mock_instance = mock_anthropic.return_value
-    mock_instance.messages.create = AsyncMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({
+@patch("utils.ai.client")
+@patch("utils.hook_generator.client")
+async def test_generate_text_success(mock_hook_client, mock_ai_client, client):
+    mock_ai_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({
         "twitter": {"hook": "h", "thread": [], "hashtags": []},
         "linkedin": {"title": "t", "body": "b", "hashtags": []},
         "tiktok": {"hook_line": "h", "script": {}, "on_screen_text": [], "caption": "", "hashtags": [], "audio_suggestion": ""}
     }))]))
+    mock_hook_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": ["Hook one here.", "Hook two here.", "Hook three here.", "Hook four here.", "Hook five here."]}))]))
 
     res = await client.post("/api/auth/signup", json={"email": "gen@example.com", "password": "password123"})
     token = res.json()["token"]
 
     response = await client.post("/api/generate/", 
-        json={"input_type": "text", "content": "test", "platforms": ["twitter"], "tone": "professional"},
+        json={"input_type": "text", "content": _LONG_TEXT, "platforms": ["twitter"], "tone": "professional"},
         headers={"Authorization": f"Bearer {token}"}
     )
     assert response.status_code == 200
+    assert response.json()["success"] is True
 
-@patch("utils.ai.AsyncAnthropic")
-@patch("utils.ai.extract_content_from_url")
-async def test_generate_url_success(mock_extract, mock_anthropic, client):
-    mock_extract.return_value = "Content"
-    mock_instance = mock_anthropic.return_value
-    mock_instance.messages.create = AsyncMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": {}}))]))
+@patch("utils.ai.client")
+@patch("utils.hook_generator.client")
+@patch("routes.generate.extract_content_from_url")
+async def test_generate_url_success(mock_extract, mock_hook_client, mock_ai_client, client):
+    mock_extract.return_value = _LONG_TEXT
+    mock_ai_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": {"hook": "Most founders waste months building the wrong product before talking to users.", "thread": ["1/ Start with the painful problem."], "hashtags": ["#startups"]}}))]))
 
+    mock_hook_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": ["Hook one here.", "Hook two here.", "Hook three here.", "Hook four here.", "Hook five here."]}))]))
     res = await client.post("/api/auth/signup", json={"email": "url@example.com", "password": "password123"})
     token = res.json()["token"]
 
@@ -135,30 +185,41 @@ async def test_generate_url_success(mock_extract, mock_anthropic, client):
         headers={"Authorization": f"Bearer {token}"}
     )
     assert response.status_code == 200
+    assert response.json()["success"] is True
 
-@patch("utils.ai.AsyncAnthropic")
-async def test_generate_all_platforms(mock_anthropic, client):
-    mock_instance = mock_anthropic.return_value
-    mock_instance.messages.create = AsyncMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({
-        "twitter": {}, "linkedin": {}, "tiktok": {}
+@patch("utils.ai.client")
+@patch("utils.hook_generator.client")
+async def test_generate_all_platforms(mock_hook_client, mock_ai_client, client):
+    mock_ai_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({
+        "twitter": {"hook": "Most founders waste months building the wrong product before talking to users.", "thread": ["1/ Start with the painful problem."], "hashtags": ["#startups"]},
+        "linkedin": {"title": "The validation lesson three failed startups taught me", "body": "Talk to users before writing code. Ship the smallest thing that solves one painful problem.", "hashtags": ["#founders"]},
+        "tiktok": {"hook_line": "Stop building before you validate.", "script": {"hook": "Stop building before you validate."}, "on_screen_text": ["Validate first"], "caption": "Validation beats building.", "hashtags": ["#startup"], "audio_suggestion": "upbeat"}
     }))]))
+    mock_hook_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": ["Hook one here.", "Hook two here.", "Hook three here.", "Hook four here.", "Hook five here."]}))]))
 
     res = await client.post("/api/auth/signup", json={"email": "all@example.com", "password": "password123"})
     token = res.json()["token"]
 
     response = await client.post("/api/generate/", 
-        json={"input_type": "text", "content": "test", "platforms": ["twitter", "linkedin", "tiktok"], "tone": "viral"},
+        json={"input_type": "text", "content": _LONG_TEXT, "platforms": ["twitter", "linkedin", "tiktok"], "tone": "viral"},
         headers={"Authorization": f"Bearer {token}"}
     )
     assert response.status_code == 200
+    assert response.json()["success"] is True
 
 async def test_generate_no_auth(client):
     response = await client.post("/api/generate/", json={})
     assert response.status_code == 401
 
-@patch("utils.ai.extract_content_from_url")
+@patch("routes.generate.extract_content_from_url")
 async def test_generate_invalid_url(mock_extract, client):
-    mock_extract.return_value = None
+    # Gate 6: the old test patched utils.ai.extract_content_from_url, a
+    # name routes/generate.py does NOT use (it imported the function
+    # directly), so the real function ran a live fetch with retries —
+    # ~1806s per run. Patching the route's own reference and failing
+    # fast keeps the test offline and fast; the route turns the fetch
+    # failure into the 400 the test asserts.
+    mock_extract.side_effect = Exception("URL extraction failed: Could not access this URL (HTTP 404). Try pasting the text directly.")
     res = await client.post("/api/auth/signup", json={"email": "invurl@example.com", "password": "password123"})
     token = res.json()["token"]
 
@@ -168,25 +229,29 @@ async def test_generate_invalid_url(mock_extract, client):
     )
     assert response.status_code == 400
 
-@patch("utils.ai.AsyncAnthropic")
-async def test_generate_limit_reached(mock_anthropic, client):
-    mock_instance = mock_anthropic.return_value
-    mock_instance.messages.create = AsyncMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": {}}))]))
+@patch("utils.ai.client")
+@patch("utils.hook_generator.client")
+async def test_generate_limit_reached(mock_hook_client, mock_ai_client, client):
+    mock_ai_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": {"hook": "Most founders waste months building the wrong product before talking to users.", "thread": ["1/ Start with the painful problem."], "hashtags": ["#startups"]}}))]))
 
+    mock_hook_client.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=json.dumps({"twitter": ["Hook one here.", "Hook two here.", "Hook three here.", "Hook four here.", "Hook five here."]}))]))
     res = await client.post("/api/auth/signup", json={"email": "limit@example.com", "password": "password123"})
     token = res.json()["token"]
 
-    for _ in range(3):
-        await client.post("/api/generate/", 
-            json={"input_type": "text", "content": "t", "platforms": ["twitter"], "tone": "p"},
-            headers={"Authorization": f"Bearer {token}"}
-        )
+    # Free-plan limit is 5; the voice-learning trigger fires on the 3rd
+    # success, so its Claude call is mocked too (offline).
+    with patch("utils.voice_learning.anthropic.Anthropic", return_value=_canned_voice_client()):
+        for _ in range(5):
+            await client.post("/api/generate/", 
+                json={"input_type": "text", "content": _LONG_TEXT, "platforms": ["twitter"], "tone": "p"},
+                headers={"Authorization": f"Bearer {token}"}
+            )
     
     response = await client.post("/api/generate/", 
-        json={"input_type": "text", "content": "t", "platforms": ["twitter"], "tone": "p"},
+        json={"input_type": "text", "content": _LONG_TEXT, "platforms": ["twitter"], "tone": "p"},
         headers={"Authorization": f"Bearer {token}"}
     )
-    assert response.status_code == 403
+    assert response.status_code == 429
 
 # --- FREE TOOL TESTS ---
 
@@ -209,16 +274,22 @@ async def test_free_hooks_empty_topic(client):
 
 @patch("stripe.checkout.Session.create")
 async def test_create_checkout_success(mock_stripe, client):
+    # Gate 6: the old test posted plan=starter, but STRIPE_PRICE_IDS has
+    # only solo/founder — and the frontend only ever sends those two
+    # (Dashboard handleUpgrade('solo'/'founder')). "Starter"/"Pro" are
+    # the marketing names for the same price IDs (STRIPE_STARTER_PRICE_ID
+    # -> solo, STRIPE_PRO_PRICE_ID -> founder); no "starter" checkout
+    # plan exists, so the test now uses the valid plan the UI sends.
     mock_stripe.return_value = MagicMock(url="http://stripe.com")
     
     res = await client.post("/api/auth/signup", json={"email": "pay@example.com", "password": "password123"})
     token = res.json()["token"]
 
-    response = await client.post("/api/payments/create-checkout?plan=starter", headers={"Authorization": f"Bearer {token}"})
+    response = await client.post("/api/payments/create-checkout?plan=solo", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
 
 async def test_create_checkout_no_auth(client):
-    response = await client.post("/api/payments/create-checkout?plan=starter")
+    response = await client.post("/api/payments/create-checkout?plan=solo")
     assert response.status_code == 401
 
 async def test_create_checkout_invalid_plan(client):

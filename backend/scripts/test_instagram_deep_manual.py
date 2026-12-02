@@ -1,8 +1,12 @@
 """
-Deep automated test for Instagram OAuth integration.
+Deep manual test for Instagram OAuth integration.
 Found issues will be printed as FAIL with explanation.
-Run from backend/ with: python -m pytest tests/test_instagram_deep.py -v -s
-Or directly: python tests/test_instagram_deep.py
+
+Gate 6: moved OUT of backend/tests/ — this file runs live checks on
+collection (real Facebook Graph calls, real backend on :8000) and has 0
+pytest test functions, so it must never be collected by the suite.
+Run it by hand only, when you need to debug Instagram OAuth:
+    python backend/scripts/test_instagram_deep_manual.py
 """
 
 import os
