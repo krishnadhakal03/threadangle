@@ -90,7 +90,7 @@ models:
     vram_mb: 512
     ram_mb: 0
     typical_time_s: 5
-    quality_notes: ONLY if it wins the Gate 7 blind comparison; voice files ~0.1 MB each — download only af_heart + 2 alternates, not all 54
+    quality_notes: ONLY if it wins the Gate 7 blind comparison; voice files ~0.1 MB each — download only af_heart + 2 alternates, not all 54 (voices/af_heart.pt, voices/am_adam.pt, voices/af_bella.pt)
     local_path: 'C:\AI\models\kokoro\kokoro-v1_0.pth'
     install_check: file
     import_name: ''

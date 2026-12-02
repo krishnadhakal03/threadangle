@@ -12,6 +12,17 @@ partial calibration is worse than none.
 Usage (from ``backend/``):
     venv/bin/python scripts/calibrate_tts.py [--voice VOICE]
         [--out-dir DIR] [--keep-audio]
+    venv-gpu\\Scripts\\python.exe scripts/calibrate_tts.py
+        --provider kokoro [--kokoro-voice af_heart]
+
+The ``--provider kokoro`` run (Gate 7) measures the SAME corpus
+against Kokoro audio instead of Edge audio and rewrites ONLY the
+``BEGIN/END KOKORO GENERATED CONSTANTS`` block in
+``backend/utils/tts_calibration.py`` — the Edge constants are never
+touched by a Kokoro run, and vice versa. Kokoro audio is timed
+from the WAV header (``local_tts.measure_wav_duration_seconds``),
+not ffprobe; the Edge run still uses ffprobe on MP3s. Run it on
+the laptop, after the blind comparison's model is installed.
 
 VM result, 2026-12-02 — edge-tts UNREACHABLE from this VM (three
 attempts, all against speech.platform.bing.com:443):
@@ -50,6 +61,7 @@ from utils.tts_calibration import (  # noqa: E402
     CORPUS_SHA,
     compute_calibration,
     get_calibration,
+    get_kokoro_calibration,
     measure_mp3_duration_seconds,
 )
 
@@ -99,30 +111,105 @@ def write_constants(result) -> None:
     )
 
 
+_KOKORO_BLOCK_RE = re.compile(
+    r"(?P<start># BEGIN KOKORO GENERATED CONSTANTS.*?)\n"
+    r"(?P<body>.*?)"
+    r"(?P<end># END KOKORO GENERATED CONSTANTS)",
+    re.DOTALL,
+)
+
+
+def _render_kokoro_constants_block(result) -> str:
+    """The generated Kokoro block text for a measured result.
+
+    ``result.edge_tts_version`` carries the kokoro package version
+    here (``compute_calibration`` is provider-agnostic and its
+    version field is named for Edge) — it is rendered as
+    ``KOKORO_VERSION``, never as an Edge version.
+    """
+    lines = [
+        "# BEGIN KOKORO GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py --provider kokoro",
+        "# (and never by the Edge run). Never edit by hand.",
+        f"KOKORO_WPM_MEDIAN: float = {result.wpm_median:.2f}",
+        f"KOKORO_CHARS_PER_SEC: float = {result.chars_per_sec:.2f}",
+        f'KOKORO_VOICE: str = "{result.voice}"',
+        f'KOKORO_MEASURED_AT: str | None = "{result.measured_at}"',
+        f'KOKORO_VERSION: str | None = "{result.edge_tts_version}"',
+        f"KOKORO_WORST_RESIDUAL_PCT: float | None = {result.worst_residual_pct:.2f}",
+        "KOKORO_MEASURED: bool = True",
+        f'KOKORO_PROVENANCE: str = "MEASURED {result.measured_at} voice '
+        f'{result.voice} kokoro {result.edge_tts_version} corpus '
+        f'{CORPUS_SHA[:12]}"',
+    ]
+    return "\n".join(lines)
+
+
+def write_kokoro_constants(result) -> None:
+    """Rewrite ONLY the Kokoro generated constants block in
+    ``tts_calibration.py``; the Edge block and everything else in
+    the file are untouched."""
+    text = CONSTANTS_PATH.read_text(encoding="utf-8")
+    match = _KOKORO_BLOCK_RE.search(text)
+    if not match:
+        raise RuntimeError(
+            f"Kokoro generated-constants markers not found in {CONSTANTS_PATH} "
+            "— refusing to rewrite the file."
+        )
+    new_block = _render_kokoro_constants_block(result)
+    CONSTANTS_PATH.write_text(
+        text[: match.start("body")] + new_block + "\n" + text[match.start("end"):],
+        encoding="utf-8",
+    )
+
+
 def run_calibration(
     *,
     voice: str | None = None,
     out_dir: str | Path | None = None,
     keep_audio: bool = False,
+    provider: str = "edge",
 ):
     """Synthesize the corpus, measure it, write the constants.
 
     Returns the :class:`CalibrationResult`. Raises on the first
     failure (synthesis, ffprobe, or the constants write) and writes
     nothing in that case — the constants file is only touched after
-    all 10 measurements succeed.
+    all 10 measurements succeed. ``provider="kokoro"`` synthesizes
+    with Kokoro (``utils.local_tts``) to WAV and times from the WAV
+    header; the Edge path is unchanged. The caller writes the
+    matching block (``write_constants`` for Edge,
+    ``write_kokoro_constants`` for Kokoro) — this function never
+    writes the file itself.
     """
-    voice = voice or os.getenv("EDGE_TTS_VOICE") or DEFAULT_VOICE
-    edge_tts_version = importlib.metadata.version("edge-tts")
+    is_kokoro = provider == "kokoro"
+    if is_kokoro:
+        from utils.local_tts import (
+            DEFAULT_VOICE as KOKORO_DEFAULT_VOICE,
+        )
+        from utils.local_tts import (
+            measure_wav_duration_seconds,
+            synthesize_kokoro,
+        )
+
+        voice = voice or os.getenv("KOKORO_VOICE") or KOKORO_DEFAULT_VOICE
+        provider_version = importlib.metadata.version("kokoro")
+    else:
+        voice = voice or os.getenv("EDGE_TTS_VOICE") or DEFAULT_VOICE
+        provider_version = importlib.metadata.version("edge-tts")
+    suffix = ".wav" if is_kokoro else ".mp3"
     tmp = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="tts_calib_"))
     tmp.mkdir(parents=True, exist_ok=True)
 
     measurements = []
     for idx, sentence in enumerate(CORPUS, start=1):
-        out_path = tmp / f"sentence_{idx:02d}.mp3"
-        print(f"[{idx}/10] synthesizing ({voice}): {sentence[:60]}…")
-        generate_edge_tts_sync(sentence, str(out_path), voice=voice)
-        duration = measure_mp3_duration_seconds(str(out_path))
+        out_path = tmp / f"sentence_{idx:02d}{suffix}"
+        print(f"[{idx}/10] synthesizing ({provider} {voice}): {sentence[:60]}…")
+        if is_kokoro:
+            synthesize_kokoro(sentence, str(out_path), voice=voice)
+            duration = measure_wav_duration_seconds(str(out_path))
+        else:
+            generate_edge_tts_sync(sentence, str(out_path), voice=voice)
+            duration = measure_mp3_duration_seconds(str(out_path))
         print(f"[{idx}/10] {duration:.3f}s")
         measurements.append({"text": sentence, "duration_s": duration})
 
@@ -130,12 +217,14 @@ def run_calibration(
         measurements,
         voice=voice,
         measured_at=date.today().isoformat(),
-        edge_tts_version=edge_tts_version,
+        # Field is named for Edge; for Kokoro it carries the kokoro
+        # package version (rendered as KOKORO_VERSION).
+        edge_tts_version=provider_version,
     )
     if not keep_audio and out_dir is None:
         for idx in range(1, 11):
             try:
-                (tmp / f"sentence_{idx:02d}.mp3").unlink()
+                (tmp / f"sentence_{idx:02d}{suffix}").unlink()
             except FileNotFoundError:
                 pass
         try:
@@ -147,40 +236,56 @@ def run_calibration(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Measure the Edge TTS voice and write the "
-        "calibration constants (plan Appendix C)."
+        description="Measure the Edge TTS voice (or Kokoro with "
+        "--provider kokoro) and write the calibration constants "
+        "(plan Appendix C)."
+    )
+    parser.add_argument(
+        "--provider",
+        default="edge",
+        choices=["edge", "kokoro"],
+        help="Voice to measure: edge (default) or kokoro (Gate 7; "
+        "rewrites only the Kokoro constants block)",
     )
     parser.add_argument(
         "--voice",
         default=None,
-        help="Edge TTS voice (default: EDGE_TTS_VOICE or en-US-GuyNeural)",
+        help="Edge TTS voice (default: EDGE_TTS_VOICE or en-US-GuyNeural); "
+        "with --provider kokoro, the Kokoro voice (default: KOKORO_VOICE or af_heart)",
     )
     parser.add_argument(
         "--out-dir",
         default=None,
-        help="Keep the corpus MP3s in this directory (default: temp dir, deleted)",
+        help="Keep the corpus audio in this directory (default: temp dir, deleted)",
     )
     parser.add_argument(
         "--keep-audio",
         action="store_true",
-        help="Keep the corpus MP3s in the temp dir instead of deleting them",
+        help="Keep the corpus audio in the temp dir instead of deleting them",
     )
     args = parser.parse_args(argv)
 
-    old = get_calibration()
+    is_kokoro = args.provider == "kokoro"
+    old = get_kokoro_calibration() if is_kokoro else get_calibration()
     print("Old constants:")
     print(f"  measured={old['measured']} provenance={old['provenance']}")
     print(f"  WPM_MEDIAN={old['wpm_median']} CHARS_PER_SEC={old['chars_per_sec']}")
     print(f"  voice={old['voice']} measured_at={old['measured_at']}")
     try:
         result = run_calibration(
-            voice=args.voice, out_dir=args.out_dir, keep_audio=args.keep_audio
+            voice=args.voice,
+            out_dir=args.out_dir,
+            keep_audio=args.keep_audio,
+            provider=args.provider,
         )
     except Exception as exc:  # noqa: BLE001 — fail visibly, write nothing
         print(f"CALIBRATION FAILED — constants unchanged: {exc}", file=sys.stderr)
         return 1
 
-    write_constants(result)
+    if is_kokoro:
+        write_kokoro_constants(result)
+    else:
+        write_constants(result)
     print("New constants (written to utils/tts_calibration.py):")
     for key, value in result.as_dict().items():
         if key != "per_sentence":

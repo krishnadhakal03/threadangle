@@ -60,7 +60,7 @@ ELEVENLABS_USD_PER_1000_CHARS = 0.30
 
 #: Providers returned by routes.voice_gen.generate_voice that cost
 #: zero ElevenLabs credits.
-FREE_TTS_PROVIDERS = frozenset({"free", "silent", "edge_tts", "gtts", "pyttsx3"})
+FREE_TTS_PROVIDERS = frozenset({"free", "silent", "edge_tts", "gtts", "pyttsx3", "kokoro"})
 
 
 def is_dry_run_enabled() -> bool:

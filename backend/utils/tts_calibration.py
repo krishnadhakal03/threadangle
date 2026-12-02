@@ -93,6 +93,36 @@ MEASURED: bool = False
 PROVENANCE: str = "UNMEASURED — pending laptop synthesis"
 # END GENERATED CONSTANTS
 
+# ── Kokoro generated constants (measured) ──────────────────────────────
+# BEGIN KOKORO GENERATED CONSTANTS — rewritten by
+# scripts/calibrate_tts.py --provider kokoro. Never edit by hand.
+# The Edge block above is rewritten ONLY by the Edge run; the Kokoro
+# block ONLY by the Kokoro run — neither run touches the other
+# voice's constants. Same corpus, same math (compute_calibration),
+# Kokoro audio instead of Edge audio; duration is measured from the
+# WAV header (local_tts.measure_wav_duration_seconds), not ffprobe.
+#: Words per minute, median across the corpus. PLACEHOLDER
+#: (unmeasured): same fallback derivation as the Edge constants
+#: (60 / 0.38), NOT a measured Kokoro rate.
+KOKORO_WPM_MEDIAN: float = 157.89
+#: Characters per second, median across the corpus. PLACEHOLDER
+#: (unmeasured): same fallback derivation as the Edge constants.
+KOKORO_CHARS_PER_SEC: float = 14.58
+#: Voice the constants were measured against (or would be).
+KOKORO_VOICE: str = "af_heart"
+#: Date the constants were measured (ISO date), or None if unmeasured.
+KOKORO_MEASURED_AT: str | None = None
+#: kokoro package version used for the measurement.
+KOKORO_VERSION: str | None = None
+#: Worst per-sentence residual (%), None while unmeasured.
+KOKORO_WORST_RESIDUAL_PCT: float | None = None
+#: False until a real Kokoro synthesis run has populated the
+#: constants above.
+KOKORO_MEASURED: bool = False
+#: Plain-language provenance. Never present a placeholder as measured.
+KOKORO_PROVENANCE: str = "UNMEASURED — pending laptop synthesis (Kokoro af_heart)"
+# END KOKORO GENERATED CONSTANTS
+
 #: Disagreement between the words-based and chars-based estimates above
 #: which the words-based figure wins and the disagreement is logged.
 CROSS_CHECK_TOLERANCE_PCT: float = 15.0
@@ -262,6 +292,28 @@ def get_calibration() -> dict:
     }
 
 
+def get_kokoro_calibration() -> dict:
+    """Current Kokoro constants + provenance (Gate 7).
+
+    Same shape as :func:`get_calibration`, same corpus — the
+    Kokoro voice's own measured set. ``measured`` is False until
+    ``scripts/calibrate_tts.py --provider kokoro`` has run on the
+    laptop; until then the WPM figures are the same fallback
+    derivation as the Edge placeholders, flagged UNMEASURED.
+    """
+    return {
+        "wpm_median": KOKORO_WPM_MEDIAN,
+        "chars_per_sec": KOKORO_CHARS_PER_SEC,
+        "voice": KOKORO_VOICE,
+        "measured_at": KOKORO_MEASURED_AT,
+        "kokoro_version": KOKORO_VERSION,
+        "corpus_sha": CORPUS_SHA,
+        "worst_residual_pct": KOKORO_WORST_RESIDUAL_PCT,
+        "measured": KOKORO_MEASURED,
+        "provenance": KOKORO_PROVENANCE,
+    }
+
+
 @dataclass
 class DurationEstimate:
     """Per-beat duration estimate from the calibration constants."""
@@ -280,17 +332,25 @@ def estimate_seconds(
     *,
     wpm: float | None = None,
     chars_per_sec: float | None = None,
+    provider: str = "edge",
 ) -> DurationEstimate:
     """Duration of ``text`` at the calibrated rate.
 
+    ``provider="kokoro"`` selects the Kokoro constant set
+    (``KOKORO_WPM_MEDIAN`` etc.); anything else uses the Edge set.
+    An explicit ``wpm`` / ``chars_per_sec`` still wins over both.
     Words-based figure is primary: ``words ÷ (WPM / 60)``. Chars/sec
     is the cross-check: ``chars ÷ CHARS_PER_SEC``. If the two disagree
     by more than ``CROSS_CHECK_TOLERANCE_PCT`` (15%), the words-based
     figure wins and the disagreement is logged (and flagged on the
     returned estimate so the planner can report it).
     """
-    wpm = WPM_MEDIAN if wpm is None else wpm
-    cps = CHARS_PER_SEC if chars_per_sec is None else chars_per_sec
+    if wpm is None:
+        wpm = KOKORO_WPM_MEDIAN if provider == "kokoro" else WPM_MEDIAN
+    if chars_per_sec is None:
+        cps = KOKORO_CHARS_PER_SEC if provider == "kokoro" else CHARS_PER_SEC
+    else:
+        cps = chars_per_sec
     words = count_words(text)
     chars = len(text or "")
     words_seconds = words / (wpm / 60.0) if wpm > 0 else 0.0
