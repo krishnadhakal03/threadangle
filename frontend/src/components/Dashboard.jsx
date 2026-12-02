@@ -9,6 +9,7 @@ import HelpChatbot from './HelpChatbot';
 import SocialPlatformIcon from './SocialPlatformIcon';
 import TimelinePreview from './TimelinePreview';
 import VideoEditor from './VideoEditor';
+import HookPicker from './HookPicker';
 
 const stripePromise = loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY);
 
@@ -1191,6 +1192,14 @@ function AIVideoModal({
             </>
           ) : (
             <>
+          {/* Phase 2 Gate 1 — creative flow step 1: scored hooks. The
+              picker sits at the top of step 1 (Script Input); picking
+              a hook fills the script's Hook field below. */}
+          <HookPicker
+            defaultTopic={form?.topic || form?.niche || ''}
+            dryRun={form.dryRun !== false}
+            onPickHook={(text) => onScriptStateChange({ hook: text }, { markModified: true })}
+          />
           <div className="mb-3 flex items-center gap-2">
             <button
               onClick={() => setInputMode('script')}

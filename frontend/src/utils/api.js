@@ -153,6 +153,16 @@ export const api = {
     // Gate 6: durable job status (Gate 4 jobs API) — the batch poller
     // in Dashboard.jsx reads this until the batch reaches a terminal state.
     getJobStatus: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
+    // Phase 2 Gate 1 — creative flow, step 1: scored BodyTruth hooks.
+    generateHooks: (payload) => request('/creative/hooks', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    }),
+    getHookSet: (hookSetId) => request(`/creative/hooks/${encodeURIComponent(hookSetId)}`),
+    pickHook: (hookSetId, payload) => request(`/creative/hooks/${encodeURIComponent(hookSetId)}/pick`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    }),
     getVideoHistory: () => request('/generate/video/history'),
     getVideoHistoryItem: (generationId) => request(`/generate/video/history/${encodeURIComponent(generationId)}`),
     deleteVideoHistoryItem: async (generationId) => {
