@@ -44,9 +44,9 @@ until measured): the HF diffusers docs example for this model
 says it "requires 11GB VRAM", which EXCEEDS the OMEN's 8 GB
 card, so the diffusers path runs ONLY with CPU offload
 (``enable_model_cpu_offload()``) and offload makes it slower.
-The upstream Wan repo claims 8.19 GB — but that number comes
-from the native-code path, not the diffusers path. The
-measures the diffusers path on the laptop first; if it is
+The upstream Wan repo claims 8.19 GB, but that figure is
+measured on the native-code path rather than the diffusers
+path. The micro-benchmark measures the diffusers path on the
 unusable, the fallback order is native Wan code, then ComfyUI
 (see the design note). A fp8 T5 variant is said to exist in the
 ComfyUI ecosystem, but its exact size is UNVERIFIED — no
