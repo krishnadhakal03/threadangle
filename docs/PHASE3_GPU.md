@@ -143,6 +143,146 @@ to use it for SDXL.
   is same prompt + same seed → identical hash on the same
   machine.
 
+## Gate 8 — §Wan-decision: diffusers WanPipeline (not native Wan code, not ComfyUI)
+
+**Decision (written Dec 2, 2026, before any Gate 8 code): use
+diffusers `WanPipeline` (`Wan-AI/Wan2.1-T2V-1.3B-Diffusers`,
+bf16, `enable_model_cpu_offload()`) in
+`backend/utils/local_video.py`. No native Wan repo checkout, no
+ComfyUI server.**
+
+**Why — same stack as Gate 5, not fashion:**
+
+1. **One stack, one venv.** diffusers 0.43.0 + torch 2.9.1+cu128
+   are already pinned in `backend/requirements-gpu.txt` (Gate 1)
+   for the SDXL/Wan tiers, and diffusers 0.43.0 is ≥ 0.33.1, the
+   version that added official `WanPipeline` support. Native Wan
+   code would add a second checkout (the Wan-AI/Wan2.1 repo, its
+   own dependency set, its own `generate.py` CLI) and ComfyUI
+   would add a second server — both for a job that is a single
+   function call returning one MP4.
+2. **One GPU lifecycle, not two.** The backend already owns it
+   (`gpu_scheduler` `Semaphore(1)`, VRAM budget, OOM ladder,
+   `gpu_capability`, `model_registry`). A ComfyUI worker would
+   duplicate the queue and VRAM accounting in a second process,
+   and a failure would split across two logs.
+3. **The public seam is the same either way, so the decision is
+   reversible for the price of one module.**
+   `local_video.py` takes (prompt, size, fps, frames, seed) and
+   returns a file path. The Asset Router, the render worker, and
+   the tests only ever see that seam. If a later measurement
+   finds a concrete need the diffusers pipeline cannot meet, the
+   swap is contained in this one file.
+4. **Failure modes stay in-process and visible.** A diffusers
+   exception is caught by the router and falls back to the
+   motion-plate proposal with the reason recorded; a ComfyUI
+   failure could equally be a dead server, a timed-out HTTP call,
+   or a workflow error — three more ways to be down.
+
+**The honest flag — 11 GB vs 8.19 GB (plan §5, Appendix A3,
+neither number wins until measured):** the HF diffusers docs
+example for this model says it "requires 11GB VRAM" — which
+EXCEEDS the OMEN's 8 GB card — so the diffusers path runs ONLY
+with CPU offload (`enable_model_cpu_offload()`), and offload
+makes it slower. The upstream Wan repo claims 8.19 GB, but that
+number comes from the native-code path (b), not diffusers. The
+two numbers come from different paths (diffusers bf16 + offload
+vs native code) and different measurement conditions; neither is
+adopted here as the budget. The micro-benchmark (Gate 9 input,
+procedure in the Gate 8 section below) measures the diffusers
+path on the laptop first, and the kill condition decides.
+
+**Fallback order (tried in this order, on the laptop, with the
+numbers recorded for each):**
+
+1. **(a) diffusers `WanPipeline` + CPU offload** — the default
+   above. If the micro-benchmark passes (one 5 s clip ≤ 10 min,
+   no unfixable OOM), the tier is adopted on this path and the
+   other paths are never tried.
+2. **(b) Native Wan code** (Wan-AI/Wan2.1 repo,
+   `generate.py --task t2v-1.3B --size 832*480`) — tried ONLY if
+   (a) is unusable (kill condition fires on the diffusers path).
+   This is the path the 8.19 GB claim comes from; if it passes
+   the same ≤ 10 min bar, the wrapper is re-pointed at it (the
+   seam stays the same) and the note is updated with the numbers.
+3. **(c) ComfyUI API worker** — the laptop plan's path. Tried
+   ONLY if both (a) and (b) are unusable. If (c) also fails the
+   bar, the kill condition fires and Phase 3 re-scopes (below).
+
+**fp8 T5 variant — UNVERIFIED, not a download basis.** The plan
+says a fp8 T5 variant exists in the ComfyUI ecosystem and would
+cut the total substantially, but its exact size is UNVERIFIED.
+No download decision is based on it. The number the approver
+works from is the official repo total **~17.6 GB** (DiT 5.68 GB
++ T5-XXL text encoder ~11 GB bf16 + VAE; plan §5 M6). If the
+laptop run verifies an fp8 T5 size, it is recorded here with the
+source before any decision uses it.
+
+**Kill condition (agreed BEFORE the runs — plan §4 Gate 8 /
+§6.5, verbatim):** one 5s clip > 10 min OR any OOM that
+offload/tiling cannot fix → **RE-SCOPE**: Wan drops out of
+Phase 3, the Asset Router loses the `local-video` tier (code
+kept, tier disabled in the registry), Phase 3 = images +
+upscaling only, and the engine still works (stock + local images
++ motion plates cover most beats). The delivery report records
+the kill-condition evidence (times, VRAM, OOM logs). A re-scope
+is a decision, not a failure. On this VM the kill condition is
+UNEVALUATED — PENDING, laptop-only (see the Gate 8 section
+below).
+
+**Recorded deviation from the plan's letter (video upscale).**
+The plan's Gate 8 table says the 480p clip goes to 1080×1920
+"via ffmpeg lanczos (+ Real-ESRGAN if Gate 6 adopted)". The
+Gate 6 seam (`utils.local_upscale.upscale_plate`) is an
+IMAGE-plate seam — it takes one PIL image. Per-frame Real-ESRGAN
+on a 5 s × 16 fps clip would mean running the tiled model on
+~80 frames; at the Gate 6 bar of < 30 s/image that is up to
+~40 min per clip, which would itself trip the kill condition.
+So the video path upscales with ffmpeg lanczos unconditionally
+(`local_video.upscale_clip_lanczos`, the video analogue of
+`upscale_plate_lanczos` — same lanczos filter, same 1080×1920
+target, no duplicated logic in the render worker), and the
+Gate 6 adoption flag does not change video upscaling. The
+lanczos video upscale is the live path either way; if a
+per-frame video upscaler is ever wanted, it is a new gate, not
+a flag flip.
+
+**Dormant-flag design (two keys, both must turn — the Gate 6/7
+pattern).** The router attempts local-video ONLY when
+`wan_enabled()` is true, i.e. BOTH `WAN_ENABLED=1` (env, default
+`0`) AND the registry record `wan-2.1-t2v-1.3b` has
+`adopted: true` in `backend/models.local.yaml` (currently
+`false`). Either one alone keeps the tier dormant. The kill
+condition is enforced in code, not just in the note:
+`local_video.evaluate_kill_condition()` disables the tier
+(sets the in-process kill flag, logged) when a generation
+exceeds 10 min or raises an unfixable OOM, and the router then
+routes the scene to the next tier.
+
+**Implementation shape (the seam, decided here):**
+
+- Lazy load — never at import; the backend boots with no model
+  and no diffusers/torch installed.
+- Official diffusers repo (`Wan-AI/Wan2.1-T2V-1.3B-Diffusers`),
+  bf16, `local_files_only=True`, never a silent download; absent
+  model refuses naming the approved M6 download command.
+- 832×480, 5 s, 16 fps, 33 frames; VAE in fp16;
+  `enable_model_cpu_offload()` (the 8 GB card is the default
+  path there); output MP4 via `export_to_video`; one clip at a
+  time (the Gate 1 scheduler enforces it).
+- Seed via `torch.Generator`, deterministic from prompt + scene
+  idx (sha256 → int) unless passed explicitly; recorded in the
+  filename (`wan_<idx>_<seed>.mp4`) AND in `job_events`, like
+  Gate 5.
+- Router tier order once adopted: stock → local-image →
+  local-video → motion-plate → cloud-hero. Local-video is
+  attempted only when the GPU is available, the model is
+  installed, the tier is adopted, the scene is short (≤ 5 s —
+  longer scenes are split or stay stock), and the run is not
+  dry-run. A failed or refused generation falls back to the
+  motion-plate proposal with the reason recorded — never a silent
+  substitution.
+
 ## Fallbacks (the explicit-fallback rule)
 
 Every GPU tier degrades to the current CPU/stock path when the GPU
