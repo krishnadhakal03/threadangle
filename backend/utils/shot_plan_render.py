@@ -44,6 +44,15 @@ schema change in Gate 6), so a failure's clear reason lives on
 batch progress refresh) + a ``job_events`` row
 (stage ``shot-plan-render``, status ``failed``).
 
+Phase 3, Gate 1: migration 0005 ADDS ``ShotPlan.error_message``, so
+``_fail`` now records the reason on the plan object too.
+
+Mid-render cancel (Phase 3, Gate 1): ``batch_is_cancelled()`` is
+checked before EACH heavy stage (TTS, per-scene asset prep,
+assembly), not just once before the slot. On cancel the slot is
+released (``finally``), GPU memory is freed, and the plan is marked
+``failed`` with reason ``cancelled`` — no partial spend recorded.
+
 ``run_shot_plan_render`` NEVER raises — a background task that raises
 is a lost render with no durable record. Every path returns a
 ``{"status": ...}`` dict and persists the outcome first.
@@ -71,6 +80,7 @@ from utils.cost import (
     record_job_event,
     runway_cost_usd,
 )
+from utils.gpu_scheduler import release_gpu_memory
 from utils.render_guard import (
     acquire_render_slot,
     release_render_slot,
@@ -90,6 +100,23 @@ from utils.video_pipeline import (
 # Scene asset states the worker will render from. Anything else is a
 # visible failure (the endpoint's approve gate should have caught it).
 RENDERABLE_ASSET_STATUSES = ("matched", "fallback-approved")
+
+
+class _RenderCancelled(Exception):
+    """Raised when a mid-render cancel check fires. The message is
+    exactly "cancelled" — that is the failure reason recorded on the
+    plan (Phase 3, Gate 1)."""
+
+
+async def _check_not_cancelled(db, batch_id: str | None) -> None:
+    """Raise _RenderCancelled when the batch was cancelled.
+
+    Called before EACH heavy stage (TTS, per-scene asset prep,
+    assembly) — a cancel that lands mid-render stops the render at
+    the next stage boundary instead of running to completion.
+    """
+    if batch_id and await batch_is_cancelled(db, batch_id):
+        raise _RenderCancelled("cancelled")
 
 
 async def _fail(
@@ -127,6 +154,10 @@ async def _fail(
                     )
                 ).scalar_one_or_none()
             plan.status = "failed"
+            # Phase 3, Gate 1 (migration 0005): the reason lives on the
+            # plan object itself, so the UI can show it without joining
+            # Generation / BatchJob / job_events.
+            plan.error_message = error
             batch_id = None
             if generation is not None:
                 generation.status = "failed"
@@ -298,6 +329,12 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
         run_id = new_run_id()
 
+        # ── Cancel check 1: before TTS ──────────────────────────
+        # A cancel that lands after the slot was acquired stops here —
+        # no TTS burned, no spend.
+        async with factory() as db:
+            await _check_not_cancelled(db, batch_id)
+
         # ── TTS (production chain) ────────────────────────────────
         script_text = strip_script_labels(
             " ".join(
@@ -321,6 +358,10 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             f"[SHOTPLAN_RENDER] {plan_id} TTS provider={tts_provider} "
             f"audio={audio_path} measured_s={measured_s:.2f}"
         )
+
+        # ── Cancel check 2: before per-scene asset prep ─────────
+        async with factory() as db:
+            await _check_not_cancelled(db, batch_id)
 
         # ── Build ScenePlan rows + resolve clips ──────────────────
         scene_plans: list[ScenePlan] = []
@@ -380,6 +421,10 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await run_with_render_timeout(
                 fetch_scene_clips(to_fetch, run_id=run_id, mode="stock")
             )
+
+        # ── Cancel check 3: before assembly ─────────────────────
+        async with factory() as db:
+            await _check_not_cancelled(db, batch_id)
 
         # ── Assemble (existing helper, ffmpeg fast path) ──────────
         render = await run_with_render_timeout(
@@ -473,6 +518,14 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             "video_duration_s": video_dur,
             "measured_duration_s": measured_s,
         }
+    except _RenderCancelled:
+        # Mid-render cancel: release GPU memory, mark the plan failed
+        # with reason "cancelled", no partial spend recorded. The slot
+        # is released by the finally below.
+        release_gpu_memory()
+        print(f"[SHOTPLAN_RENDER] {plan_id} CANCELLED mid-render")
+        await _fail(factory, plan_id, user_id, "cancelled")
+        return {"status": "failed", "error": "cancelled"}
     except Exception as exc:
         # Any failure after the slot was acquired: record it visibly,
         # then release the slot (finally). Roll back first — the
