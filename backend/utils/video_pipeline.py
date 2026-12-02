@@ -245,6 +245,11 @@ class ScenePlan:
     allocation_reason: str = ""
     visual_score: int = 5           # 1-10 from visual_scoring.py
     runway_model: Optional[str] = None  # per-scene model override
+    # Phase 3, Gate 5: the router's asset source for this scene
+    # ("" when unknown — the legacy pipeline path). Generated
+    # visuals (local-image / local-video) are exempt from the
+    # non-stock cap (see _apply_scene_asset_strategy).
+    asset_source: str = ""
 
 
 def _clean_text(text: str) -> str:
@@ -865,11 +870,39 @@ def _choose_scene_asset_type(scene: "ScenePlan", intent: str) -> str:
     return "stock_video"
 
 
+#: Phase 3, Gate 5 — asset sources that are real generated visuals,
+#: not filler plates. Scenes with these sources never count against
+#: the ``max_non_stock_scenes`` cap (the cap exists because plates
+#: are filler; a generated image is a real visual).
+GENERATED_VISUAL_ASSET_SOURCES = ("local-image", "local-video")
+#: The plate asset types the cap counts. Nothing else increments
+#: ``non_stock_used`` in ``_apply_scene_asset_strategy``.
+PLATE_ASSET_TYPES = {"cta_card", "dashboard_mockup", "info_card"}
+
+
+def counts_against_non_stock_cap(asset_type: str) -> bool:
+    """Whether an asset type counts against the 2-scene non-stock
+    cap: plates only. A generated visual (``local-image`` /
+    ``local-video`` scene, or a ``generated_visual`` strategy entry)
+    never counts."""
+    return str(asset_type or "") in PLATE_ASSET_TYPES
+
+
 def _apply_scene_asset_strategy(scenes: List["ScenePlan"]) -> dict[int, dict]:
     """
     Controlled rollback strategy (stock mode):
     - stock_video is the default
     - strict, capped non-stock usage for clarity only
+
+    Gate 5 (Phase 3) cap-rule change, recorded: the
+    ``max_non_stock_scenes = 2`` cap counts motion-plate scenes
+    (plates: ``cta_card`` / ``dashboard_mockup`` / ``info_card``)
+    ONLY. A generated visual — a scene whose ``asset_source`` is
+    ``local-image`` or ``local-video`` — is a real visual, not
+    filler, so it is never re-typed as a plate and never increments
+    ``non_stock_used`` (``GENERATED_VISUAL_EXEMPT``). The same
+    rule is surfaced in the Asset Router (``plan_routing_warnings``
+    counts motion-plate fallbacks only).
     """
     scenes = list(scenes or [])
     strategy: dict[int, dict] = {}
@@ -905,6 +938,22 @@ def _apply_scene_asset_strategy(scenes: List["ScenePlan"]) -> dict[int, dict]:
         part = (scene.part or "").lower().strip()
         intent = _classify_scene_intent(scene)
         blob = _scene_blob(scene)
+
+        # Gate 5: a generated visual is exempt from the cap — it
+        # keeps its own clip and never counts as a plate.
+        if (getattr(scene, "asset_source", "") or "") in (
+            GENERATED_VISUAL_ASSET_SOURCES
+        ):
+            strategy[idx] = {
+                "intent": intent,
+                "asset_type": "generated_visual",
+                "reason": "GENERATED_VISUAL_EXEMPT",
+            }
+            print(
+                "[ASSET_STRATEGY] "
+                f"scene={idx} part={part} intent={intent} asset_type=generated_visual reason=GENERATED_VISUAL_EXEMPT"
+            )
+            continue
 
         # Coherence override: narration/action scenes should stay stock_video.
         if part == "hook":

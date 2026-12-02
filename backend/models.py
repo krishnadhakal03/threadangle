@@ -400,9 +400,11 @@ class ShotPlan(Base):
 class ShotScene(Base):
     """One scene of a Shot Plan (Phase 2, Gate 4).
 
-    ``asset_source`` is the Phase 2 enum only (``stock`` |
-    ``motion-plate`` | ``runway``) — local tiers are Phase 3 and are
-    NOT in the enum. ``asset_status`` starts at ``unmatched``: no
+    ``asset_source`` is the Phase 2 enum plus the Phase 3 local
+    tiers (``stock`` | ``local-image`` | ``local-video`` |
+    ``motion-plate`` | ``runway``) — ``local-image`` lands in
+    Phase 3 Gate 5, ``local-video`` in Gate 8 (the enum is extended
+    once, here). ``asset_status`` starts at ``unmatched``: no
     asset has been resolved for the scene yet (the Asset Router,
     Gate 5, resolves it; until then the plan cannot be approved).
     ``fallback_reason`` records WHY a fallback was proposed; it is
@@ -424,7 +426,7 @@ class ShotScene(Base):
     visual_description = Column(Text, nullable=True)
     keywords = Column(Text, nullable=True)  # JSON list of strings
     energy = Column(String, nullable=True)
-    asset_source = Column(String, nullable=True)  # stock|motion-plate|runway
+    asset_source = Column(String, nullable=True)  # stock|local-image|local-video|motion-plate|runway
     asset_ref = Column(Text, nullable=True)  # URL/path, NULL until matched
     asset_status = Column(
         String, nullable=False, default="unmatched"
