@@ -129,3 +129,36 @@ the full M1–M8 set); each line is individually approvable.
 **Check the GPU from the API:** `GET /api/generate/video/gpu-status`
 — GPU model, VRAM total/free, driver, torch CUDA, NVENC available,
 current job. Read-only; no spend, no job control.
+
+## Phase 4 — Remotion benchmark (Gate 0)
+
+Remotion is a possible addition decided by a benchmark
+(FFmpeg-only vs Remotion-only vs Remotion+FFmpeg); FFmpeg remains
+primary. Full spec + laptop runbook:
+`docs/PHASE4_REMOTION_BENCHMARK.md`. The benchmark itself (Gate 1)
+runs on the OMEN only; Gate 0 (this VM) proved the toolchain
+renders one 3-second light segment — see the Gate 0 report in
+`~/workspace/threadangle-plan/phase4-gates/gate0-report.md`.
+
+**Prerequisites (laptop):**
+
+- Node.js ≥ 20.19 (`node --version` — the launcher enforces the
+  floor from Gate 2; until then check by hand). Remotion's own
+  templates require `^20.19.0 || ^22.13.0 || >=24`.
+- The `remotion/` package installed (own `package.json`, own
+  `node_modules` — never into the backend or frontend):
+  `cd remotion && npm install`
+- Chrome Headless Shell, pulled once (~102 MB download,
+  ~243 MB unpacked into `remotion/node_modules/.remotion`):
+  `npx remotion browser ensure`
+- Disk budget for the whole Remotion project: ~570–900 MB
+  including `node_modules`, the headless browser, and bundler
+  cache. No model download is part of this phase.
+
+**Env vars** (all in `backend/.env.example`, all optional,
+defaults are safe): `REMOTION_ENABLED=0` (master switch — flips
+to `1` only when Gate 1 adopts Remotion),
+`REMOTION_BENCHMARK_MODE=0` (`1` = benchmark scenes only),
+`REMOTION_RENDER_TIMEOUT_S=600`,
+`REMOTION_TMPDIR=` (unset = workspace temp — never system
+`/tmp`).
