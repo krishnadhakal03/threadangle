@@ -14,9 +14,22 @@ Gate 3 endpoints — the three directors + the chain:
   POST /api/creative/story            — story analysis (one Haiku call)
   POST /api/creative/visual           — visual direction (pure, no call)
   POST /api/creative/evidence         — evidence direction (pure, no call)
-  POST /api/creative/plan             — the full chain (3 Haiku calls)
+  POST /api/creative/plan             — the full chain (3 Haiku calls);
+                                        Gate 4 persists the Shot Plan draft
 
-Gate 4+ endpoints (shot plan) are added by their own gates.
+Gate 4 endpoints — the editable Shot Plan (tables + API):
+  GET  /api/creative/shot-plan/{id}   — fetch the plan + its scenes
+  PUT  /api/creative/shot-plan/{id}   — edit plan metadata
+  PUT  /api/creative/shot-plan/{id}/scenes/{scene_id}
+                                       — edit one scene (sets user_edited)
+  POST /api/creative/shot-plan/{id}/scenes/{scene_id}/move
+                                       — reorder by idx swap
+  POST /api/creative/shot-plan/{id}/scenes/{scene_id}/approve-fallback
+  POST /api/creative/shot-plan/{id}/approve
+                                       — plan-level approval (server-enforced)
+  POST /api/creative/shot-plan/{id}/render
+                                       — approved plan → BatchJob (idempotent)
+  GET  /api/creative/shot-plan/{id}/status — plan + render-job status
 
 All endpoints sit behind ``require_full_access_user`` (the same beta
 gate ``routes/generate.py`` uses). The Claude-backed endpoint carries
@@ -46,16 +59,18 @@ import json
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import require_full_access_user
 from database import get_db
-from models import Generation, HookSet, User
-from utils.cost import is_dry_run_enabled, record_costs
+from models import BatchJob, Generation, HookSet, ShotPlan, ShotScene, User
+from utils.batch_queue import create_batch_row, find_batch_by_idempotency_key
+from utils.cost import is_dry_run_enabled, record_costs, record_job_event
 from utils.hook_engine import (
     MAX_TOPIC_LENGTH,
     HookGenerationError,
@@ -768,8 +783,9 @@ async def create_plan(
 
     Response: hooks + picked hook, script plan, story, directed
     scenes + continuity notes, evidence, and the Shot Plan draft
-    (``story_json`` / ``evidence_json`` — the shape Gate 4 will store;
-    this gate stores nothing).
+    (``story_json`` / ``evidence_json`` — Gate 4 PERSISTS the draft
+    to the shot_plans / shot_scenes tables, so GET /shot-plan/{id}
+    returns it; ``shot_plan_id`` is in the response).
     """
     topic = _validate_topic(payload)
     format_name = str(payload.get("format") or DEFAULT_FORMAT).strip()
@@ -933,6 +949,29 @@ async def create_plan(
                 ),
             )
         generation_id = generation.id
+    # ── Gate 4: persist the Shot Plan draft ───────────────────────
+    # The draft is stored (story_json / evidence_json on the row, one
+    # ShotScene per directed scene) in the SAME commit as the ledger
+    # rows, so a chain run never returns a plan id it did not store.
+    # Scenes start asset_status="unmatched" — no asset has been
+    # resolved yet; the Asset Router (Gate 5) resolves them, and the
+    # plan cannot be approved until it has.
+    shot_plan_row = await _persist_shot_plan(
+        db,
+        user_id=current_user.id,
+        topic=topic,
+        format_name=format_cfg.get("name", format_name),
+        hook_id=(
+            str(payload.get("hook_set_id"))
+            if payload.get("hook_set_id")
+            else None
+        ),
+        generation_id=generation_id,
+        story=story,
+        evidence=evidence,
+        directed_scenes=shot_plan["scenes"],
+        planned_duration_s=float(script_plan["total_seconds"]),
+    )
     await db.commit()
 
     return {
@@ -950,6 +989,643 @@ async def create_plan(
             "story_json": story,
             "evidence_json": evidence,
         },
+        "shot_plan_id": shot_plan_row.id,
         "dry_run": dry_run,
         "generation_id": generation_id,
+    }
+
+
+# ── Gate 4 — Editable Shot Plan (tables + API) ───────────────────────────────
+# The plan becomes a durable, editable object: ShotPlan + ShotScene
+# rows, a GET/PUT API, and per-scene edit / reorder / fallback
+# approval. This is the human approval gate for the creative layer —
+# nothing renders from a Shot Plan the user has not approved.
+#
+# Approval rule (server-enforced, never a UI convention): approve
+# returns 400 listing the blocking scenes unless EVERY scene has
+# asset_status != "unmatched" AND != "fallback-proposed" — i.e. every
+# fallback is approved or the scene was edited to a matched asset.
+# The Asset Router that PROPOSES fallbacks is Gate 5; this gate
+# implements the approval endpoint and the state transition, and a
+# scene can reach "fallback-proposed" via a direct write for now.
+#
+# Render (closes the Phase 1 idempotency gap for the new flow): the
+# plan must be status "approved" AND the request must carry an
+# Idempotency-Key header. A double-submit with the same key returns
+# the original job — one BatchJob, one set of cost records. The job
+# is created through the existing batch path (create_batch_row, the
+# POST /api/video/batch internals), not a parallel worker. The
+# approval check runs BEFORE any job is created (the Phase 1
+# slot-before-TTS rule — no TTS or stock spend has happened by then).
+# Gate 4 creates the durable job (BatchJob + Generation, plan
+# mirrored into the Generation's legacy JSON columns, plan status
+# "rendering"); the shot-plan-aware worker that ASSEMBLES the video
+# from these scenes is Gate 6 — no background render task is started
+# here, so no render slot is acquired or held.
+
+ASSET_SOURCES = ("stock", "motion-plate", "runway")
+# asset_status values that BLOCK plan-level approval.
+BLOCKING_ASSET_STATUSES = ("unmatched", "fallback-proposed")
+# A plan in flight cannot be edited or re-approved.
+EDITABLE_PLAN_STATUSES = ("draft", "approved", "failed", "done")
+
+
+def _scene_response(scene: ShotScene) -> dict:
+    """Public shape of one ShotScene row."""
+    return {
+        "id": scene.id,
+        "shot_plan_id": scene.shot_plan_id,
+        "idx": scene.idx,
+        "start_s": scene.start_s,
+        "end_s": scene.end_s,
+        "part": scene.part,
+        "narration_text": scene.narration_text,
+        "on_screen_text": scene.on_screen_text,
+        "visual_description": scene.visual_description,
+        "keywords": json.loads(scene.keywords or "[]"),
+        "energy": scene.energy,
+        "asset_source": scene.asset_source,
+        "asset_ref": scene.asset_ref,
+        "asset_status": scene.asset_status,
+        "fallback_reason": scene.fallback_reason,
+        "visual_score": scene.visual_score,
+        "credits_cost": scene.credits_cost,
+        "approved": bool(scene.approved),
+        "user_edited": bool(scene.user_edited),
+    }
+
+
+def _shot_plan_response(plan: ShotPlan, scenes: list[ShotScene]) -> dict:
+    """Public shape of a ShotPlan row + its scenes (ordered by idx)."""
+    return {
+        "id": plan.id,
+        "generation_id": plan.generation_id,
+        "user_id": plan.user_id,
+        "topic": plan.topic,
+        "format": plan.format,
+        "status": plan.status,
+        "hook_id": plan.hook_id,
+        "story_json": json.loads(plan.story_json or "null"),
+        "evidence_json": json.loads(plan.evidence_json or "null"),
+        "planned_duration_s": plan.planned_duration_s,
+        "measured_duration_s": plan.measured_duration_s,
+        "created_at": (
+            plan.created_at.isoformat()
+            if plan.created_at is not None
+            else None
+        ),
+        "updated_at": (
+            plan.updated_at.isoformat()
+            if plan.updated_at is not None
+            else None
+        ),
+        "scenes": [_scene_response(s) for s in scenes],
+    }
+
+
+async def _load_shot_plan(
+    db: AsyncSession, plan_id: str, user_id: int
+) -> ShotPlan:
+    """A shot plan owned by this user, or 404 (existence is never
+    leaked across users — same pattern as _load_hook_set)."""
+    result = await db.execute(
+        select(ShotPlan).where(
+            ShotPlan.id == plan_id, ShotPlan.user_id == user_id
+        )
+    )
+    plan = result.scalar_one_or_none()
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Shot plan not found")
+    return plan
+
+
+async def _load_plan_scenes(
+    db: AsyncSession, plan_id: str
+) -> list[ShotScene]:
+    """The plan's scenes, ordered by idx (the display + render order)."""
+    result = await db.execute(
+        select(ShotScene)
+        .where(ShotScene.shot_plan_id == plan_id)
+        .order_by(ShotScene.idx)
+    )
+    return list(result.scalars().all())
+
+
+async def _load_scene(
+    db: AsyncSession, plan: ShotPlan, scene_id: int
+) -> ShotScene:
+    """One scene of this plan, or 404 (a scene id from another plan
+    is a 404 here, never a cross-plan edit)."""
+    result = await db.execute(
+        select(ShotScene).where(
+            ShotScene.id == scene_id,
+            ShotScene.shot_plan_id == plan.id,
+        )
+    )
+    scene = result.scalar_one_or_none()
+    if scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found")
+    return scene
+
+
+def _blocking_scenes(scenes: list[ShotScene]) -> list[dict]:
+    """Scenes that block plan-level approval: unmatched, or a
+    fallback proposed but not yet approved. The list is the 400's
+    payload — the user sees exactly which scenes block and why."""
+    return [
+        {
+            "scene_id": s.id,
+            "idx": s.idx,
+            "asset_status": s.asset_status,
+            "fallback_reason": s.fallback_reason,
+        }
+        for s in scenes
+        if s.asset_status in BLOCKING_ASSET_STATUSES
+    ]
+
+
+async def _persist_shot_plan(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    topic: str,
+    format_name: str,
+    hook_id: str | None,
+    generation_id: int | None,
+    story: dict,
+    evidence: list,
+    directed_scenes: list[dict],
+    planned_duration_s: float,
+) -> ShotPlan:
+    """Store a Gate 3 chain run as a draft Shot Plan + its scenes.
+    Adds the rows and flushes; the caller commits (the /plan endpoint
+    commits ledger rows + plan rows together, so a chain run never
+    returns a plan id it did not store). Scenes start
+    asset_status="unmatched" — Gate 5's router resolves them."""
+    plan = ShotPlan(
+        id=str(uuid.uuid4()),
+        generation_id=generation_id,
+        user_id=user_id,
+        topic=topic,
+        format=format_name,
+        status="draft",
+        hook_id=hook_id,
+        story_json=json.dumps(story),
+        evidence_json=json.dumps(evidence),
+        planned_duration_s=planned_duration_s,
+        measured_duration_s=None,
+    )
+    db.add(plan)
+    await db.flush()  # id needed for the scene FKs
+    for scene in directed_scenes or []:
+        db.add(
+            ShotScene(
+                shot_plan_id=plan.id,
+                idx=int(scene.get("idx", 0)),
+                start_s=float(scene.get("start", 0) or 0),
+                end_s=float(scene.get("end", 0) or 0),
+                part=str(scene.get("part") or "body"),
+                narration_text=str(scene.get("source_text") or ""),
+                on_screen_text=scene.get("subtitle"),
+                visual_description=scene.get("visual_description"),
+                keywords=json.dumps(list(scene.get("keywords") or [])),
+                energy=scene.get("energy"),
+                asset_source=None,
+                asset_ref=None,
+                asset_status="unmatched",
+                fallback_reason=None,
+                visual_score=scene.get("visual_score"),
+                credits_cost=float(scene.get("credits_cost") or 0.0),
+                approved=False,
+                user_edited=False,
+            )
+        )
+    await db.flush()
+    return plan
+
+
+@router.get("/shot-plan/{plan_id}")
+async def get_shot_plan(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Fetch a stored Shot Plan with its scenes (ordered by idx)."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    scenes = await _load_plan_scenes(db, plan.id)
+    return _shot_plan_response(plan, scenes)
+
+
+@router.put("/shot-plan/{plan_id}")
+async def update_shot_plan(
+    plan_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Edit plan-level metadata: ``topic``, ``format``,
+    ``planned_duration_s``, ``measured_duration_s``. Status is NOT
+    editable here — it moves only through approve / render. A plan
+    mid-render (status "rendering") cannot be edited."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    if "topic" in payload:
+        topic = str(payload.get("topic") or "").strip()
+        if not topic:
+            raise HTTPException(status_code=400, detail="topic cannot be empty")
+        plan.topic = topic
+    if "format" in payload:
+        fmt = str(payload.get("format") or "").strip()
+        if not fmt:
+            raise HTTPException(status_code=400, detail="format cannot be empty")
+        plan.format = fmt
+    for field in ("planned_duration_s", "measured_duration_s"):
+        if field in payload:
+            value = payload.get(field)
+            if value is None:
+                setattr(plan, field, None)
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=400, detail=f"{field} must be a number"
+                ) from None
+            if number < 0:
+                raise HTTPException(
+                    status_code=400, detail=f"{field} cannot be negative"
+                )
+            setattr(plan, field, number)
+    await db.commit()
+    await db.refresh(plan)
+    scenes = await _load_plan_scenes(db, plan.id)
+    return _shot_plan_response(plan, scenes)
+
+
+@router.put("/shot-plan/{plan_id}/scenes/{scene_id}")
+async def update_shot_plan_scene(
+    plan_id: str,
+    scene_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Edit one scene's text / visual / keywords. Sets
+    ``user_edited``. Supplying a non-empty ``asset_ref`` marks the
+    scene ``matched`` (the user pointed it at a real asset — a
+    proposed fallback is discarded, its reason kept as history);
+    clearing ``asset_ref`` returns the scene to ``unmatched``.
+    A plan mid-render cannot be edited."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    scene = await _load_scene(db, plan, scene_id)
+    for field in ("narration_text", "on_screen_text", "visual_description", "energy"):
+        if field in payload:
+            value = payload.get(field)
+            setattr(scene, field, str(value) if value is not None else None)
+    if "keywords" in payload:
+        keywords = payload.get("keywords")
+        if not isinstance(keywords, list) or any(
+            not isinstance(k, str) for k in keywords
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="keywords must be a list of strings",
+            )
+        scene.keywords = json.dumps(keywords)
+    if "asset_source" in payload:
+        source = payload.get("asset_source")
+        if source is not None and source not in ASSET_SOURCES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"asset_source must be one of {', '.join(ASSET_SOURCES)}",
+            )
+        scene.asset_source = source
+    if "asset_ref" in payload:
+        ref = payload.get("asset_ref")
+        ref = str(ref).strip() if ref else None
+        scene.asset_ref = ref
+        # A real asset reference resolves the scene; clearing it
+        # un-resolves it. The fallback_reason is kept either way.
+        scene.asset_status = "matched" if ref else "unmatched"
+    scene.user_edited = True
+    await db.commit()
+    await db.refresh(scene)
+    return _scene_response(scene)
+
+
+@router.post("/shot-plan/{plan_id}/scenes/{scene_id}/move")
+async def move_shot_plan_scene(
+    plan_id: str,
+    scene_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Reorder one scene by swapping its ``idx`` with its neighbour:
+    body ``{"direction": "up" | "down"}``. The swap is reflected on
+    re-GET (scenes are ordered by idx). Moving the first scene up or
+    the last scene down is a 400. A plan mid-render cannot be
+    reordered."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    direction = str(payload.get("direction") or "").strip().lower()
+    if direction not in ("up", "down"):
+        raise HTTPException(
+            status_code=400, detail='direction must be "up" or "down"'
+        )
+    scenes = await _load_plan_scenes(db, plan.id)
+    scene = next((s for s in scenes if s.id == scene_id), None)
+    if scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found")
+    pos = scenes.index(scene)
+    neighbour = pos - 1 if direction == "up" else pos + 1
+    if neighbour < 0 or neighbour >= len(scenes):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Scene is already at the {'top' if direction == 'up' else 'bottom'}",
+        )
+    other = scenes[neighbour]
+    scene.idx, other.idx = other.idx, scene.idx
+    await db.commit()
+    scenes = await _load_plan_scenes(db, plan.id)
+    return _shot_plan_response(plan, scenes)
+
+
+@router.post("/shot-plan/{plan_id}/scenes/{scene_id}/approve-fallback")
+async def approve_scene_fallback(
+    plan_id: str,
+    scene_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Approve a proposed fallback for one scene: only a scene whose
+    ``asset_status`` is ``fallback-proposed`` can be approved this
+    way (anything else is a 400). Sets ``fallback-approved`` +
+    ``approved`` and records the decision in ``job_events`` (the
+    Phase 1 record_job_event() pattern) — the audit trail Gate 5's
+    router will rely on."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    scene = await _load_scene(db, plan, scene_id)
+    if scene.asset_status != "fallback-proposed":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Only a scene with a proposed fallback can be approved "
+                f"(scene {scene_id} is {scene.asset_status})"
+            ),
+        )
+    scene.asset_status = "fallback-approved"
+    scene.approved = True
+    await record_job_event(
+        db,
+        job_id=plan.id,
+        stage="shot-plan",
+        status="fallback-approved",
+        detail=(
+            f"scene {scene.id} (idx {scene.idx}) fallback approved"
+            + (
+                f": {scene.fallback_reason}"
+                if scene.fallback_reason
+                else ""
+            )
+        ),
+    )
+    await db.commit()
+    await db.refresh(scene)
+    return _scene_response(scene)
+
+
+@router.post("/shot-plan/{plan_id}/approve")
+async def approve_shot_plan(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Approve the plan for render — enforced server-side. Returns
+    400 listing the blocking scenes unless every scene has
+    ``asset_status`` != "unmatched" AND != "fallback-proposed" (every
+    fallback approved, or the scene edited to a matched asset).
+    On success the plan is status "approved" and every scene is
+    marked approved; the decision is recorded in ``job_events``."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    scenes = await _load_plan_scenes(db, plan.id)
+    blocking = _blocking_scenes(scenes)
+    if blocking:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": (
+                    "Shot plan cannot be approved: "
+                    f"{len(blocking)} scene(s) still need an asset"
+                ),
+                "blocking_scenes": blocking,
+            },
+        )
+    plan.status = "approved"
+    for scene in scenes:
+        scene.approved = True
+    await record_job_event(
+        db,
+        job_id=plan.id,
+        stage="shot-plan",
+        status="approved",
+        detail=f"shot plan {plan.id} approved ({len(scenes)} scenes)",
+    )
+    await db.commit()
+    await db.refresh(plan)
+    scenes = await _load_plan_scenes(db, plan.id)
+    return _shot_plan_response(plan, scenes)
+
+
+@router.post("/shot-plan/{plan_id}/render")
+async def render_shot_plan(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Render an approved Shot Plan.
+
+    Order of checks (the Phase 1 slot-before-TTS rule, applied to the
+    new flow): the Idempotency-Key header is required; a repeat submit
+    with the same key returns the ORIGINAL job (one BatchJob, one set
+    of cost records); only then is approval checked, and only an
+    approved plan creates a job — an unapproved plan is a 400 and NO
+    job is created. The job is created through the existing batch
+    path (``create_batch_row``, the POST /api/video/batch internals),
+    not a parallel worker; the approved plan is mirrored into the new
+    Generation's legacy ``video_plan_json`` / ``video_scenes_json``
+    for backward compatibility, and the plan moves to "rendering".
+    """
+    if not idempotency_key or not idempotency_key.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key header is required to render a shot plan",
+        )
+    idempotency_key = idempotency_key.strip()
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+
+    # Double-submit with the same key → the original job, even if the
+    # plan has since moved to "rendering" (the retry is the same
+    # submission, not a new render).
+    existing = await find_batch_by_idempotency_key(
+        db, current_user.id, idempotency_key
+    )
+    if existing is not None:
+        gen_result = await db.execute(
+            select(Generation).where(Generation.batch_id == existing.id)
+        )
+        gen = gen_result.scalar_one_or_none()
+        return {
+            "shot_plan_id": plan.id,
+            "batch_id": existing.id,
+            "generation_id": gen.id if gen is not None else None,
+            "status": existing.status,
+            "duplicate": True,
+        }
+
+    # Approval check BEFORE any job is created: no slot, no TTS, no
+    # stock spend, no cost record for an unapproved plan.
+    if plan.status != "approved":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Shot plan must be approved before it can render "
+                f"(current status: {plan.status})"
+            ),
+        )
+
+    batch_id = str(uuid.uuid4())
+    try:
+        batch = await create_batch_row(
+            db,
+            batch_id=batch_id,
+            user_id=current_user.id,
+            total=1,
+            topics=[plan.topic],
+            idempotency_key=idempotency_key,
+        )
+    except IntegrityError:
+        # Lost a race with an identical submit; return the original.
+        await db.rollback()
+        existing = await find_batch_by_idempotency_key(
+            db, current_user.id, idempotency_key
+        )
+        if existing is not None:
+            gen_result = await db.execute(
+                select(Generation).where(Generation.batch_id == existing.id)
+            )
+            gen = gen_result.scalar_one_or_none()
+            return {
+                "shot_plan_id": plan.id,
+                "batch_id": existing.id,
+                "generation_id": gen.id if gen is not None else None,
+                "status": existing.status,
+                "duplicate": True,
+            }
+        raise
+
+    scenes = await _load_plan_scenes(db, plan.id)
+    scene_dicts = [_scene_response(s) for s in scenes]
+    generation = Generation(
+        user_id=current_user.id,
+        input_type="text",
+        input_content=plan.topic,
+        topic=plan.topic,
+        status="processing",
+        batch_id=batch.id,
+        video_plan_json=json.dumps(
+            {
+                "shot_plan_id": plan.id,
+                "topic": plan.topic,
+                "format": plan.format,
+                "story": json.loads(plan.story_json or "null"),
+                "evidence": json.loads(plan.evidence_json or "null"),
+                "planned_duration_s": plan.planned_duration_s,
+                "scenes": scene_dicts,
+            }
+        ),
+        video_scenes_json=json.dumps(scene_dicts),
+    )
+    db.add(generation)
+    await db.flush()
+    plan.generation_id = generation.id
+    plan.status = "rendering"
+    await record_job_event(
+        db,
+        job_id=batch.id,
+        stage="shot-plan",
+        status="render-queued",
+        detail=f"shot plan {plan.id} queued for render (batch {batch.id})",
+    )
+    await db.commit()
+    return {
+        "shot_plan_id": plan.id,
+        "batch_id": batch.id,
+        "generation_id": generation.id,
+        "status": "rendering",
+        "duplicate": False,
+    }
+
+
+@router.get("/shot-plan/{plan_id}/status")
+async def get_shot_plan_status(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Plan status + render-job status, for polling. ``batch_status``
+    / ``generation_stage`` / ``progress`` are None until a render
+    exists — never fabricated."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    batch_id = None
+    batch_status = None
+    generation_stage = None
+    progress = None
+    if plan.generation_id is not None:
+        gen_result = await db.execute(
+            select(Generation).where(Generation.id == plan.generation_id)
+        )
+        gen = gen_result.scalar_one_or_none()
+        if gen is not None:
+            generation_stage = gen.current_stage
+            progress = (
+                json.loads(gen.progress_json)
+                if gen.progress_json
+                else None
+            )
+            if gen.batch_id:
+                batch_id = gen.batch_id
+                batch_result = await db.execute(
+                    select(BatchJob).where(BatchJob.id == gen.batch_id)
+                )
+                batch = batch_result.scalar_one_or_none()
+                if batch is not None:
+                    batch_status = batch.status
+    return {
+        "id": plan.id,
+        "status": plan.status,
+        "generation_id": plan.generation_id,
+        "batch_id": batch_id,
+        "batch_status": batch_status,
+        "generation_stage": generation_stage,
+        "progress": progress,
     }
