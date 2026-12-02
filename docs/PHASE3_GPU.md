@@ -2,7 +2,8 @@
 
 Local GPU engine: the laptop does the heavy work, measurably. This
 note is the architecture record for the foundation built in Gate 1.
-Tier code lands in Gates 3–8; nothing here runs a model yet.
+Tier code lands in Gates 3–8; Gate 3 (faster-whisper GPU) landed
+Dec 2, 2026 — see the Gate 3 section below.
 
 ## Hardware this is built for
 
@@ -24,8 +25,24 @@ there is "available: False with a reason", never an exception.
 
 ## Tiers (order is governing — plan §3)
 
-1. **Gate 3 — faster-whisper GPU** (small model, `float16`): real
-   word-level timestamps for karaoke captions, faster.
+1. **Gate 3 — faster-whisper GPU** (small model, `float16`):
+   LANDED Dec 2, 2026 (this VM; GPU behaviour laptop-only). Device
+   via `gpu_capability.whisper_device()` — `cuda` when CUDA is
+   available AND `LOCAL_GPU_ENABLED != "off"`, else `cpu`. Model:
+   GPU → `small`, CPU → `base` (preserved); `FAST_WHISPER_MODEL`
+   still overrides on both paths. `compute_type`: `float16` on GPU
+   (plan DEFAULT — **NOT measured**: this VM has no CUDA, so the
+   float16-vs-int8 speed comparison is deferred to the laptop, Gate
+   9 micro-benchmark below), `int8` on CPU. `WHISPER_MODEL_DIR`
+   explicit (laptop `C:\AI\models\whisper`, VM
+   `~/.cache/huggingface`); absent weights refuse with a
+   `RuntimeError` naming the approved download command — never a
+   silent download — and every load passes `local_files_only=True`.
+   Layouts accepted: direct `<dir>/<name>/model.bin` (manifest
+   `--local-dir`) and HF hub cache `<hub>/models--Systran--
+   faster-whisper-<name>/snapshots/*/model.bin`. Real word-level
+   timestamps, never estimated; CPU `base` behaviour on this VM is
+   unchanged (verified against the real cached weights).
 2. **Gate 4 — NVENC encode**: `h264_nvenc` where present, libx264
    where not; ffprobe validation before a video is marked complete.
 3. **Gate 5 — SDXL images**: local images between stock and the
@@ -125,6 +142,57 @@ gets 429 + `Retry-After: 60`. Default stays 1 concurrent render.
 - No routing change, no TTS chain change, no encoder change — those
   land with their tiers in Gates 3–8.
 
+## Gate 3 micro-benchmark — procedure for Gate 9 (LAPTOP-ONLY)
+
+Pass bars (plan §6): transcribe < 30 s for 30 s audio, VRAM < 1.5 GB.
+Nothing below was measured on this VM (no CUDA); run it verbatim on
+the laptop and record the numbers in the Gate 9 benchmark report.
+
+**Fixture audio** (exact file): `backend/assets/voice_cache/voice_free_5c6c65d89d62dc0f.wav`
+— 32.37 s Edge TTS output (`en-US-GuyNeural`, the free-TTS cache
+file from the L2 runs; git-ignored, so re-use it on the laptop if it
+is present after the L1–L3 runs). If it is absent, synthesize an
+equivalent ~30 s narration first and record the path used:
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "from utils.edge_tts import generate_edge_tts_sync; generate_edge_tts_sync('Can you pass the chair stand test? Stand up from a chair five times, as fast as you can, without using your hands. Your legs carry you everywhere. This simple test predicts how long you will stay independent.', 'assets\voice_cache\whisper_bench_30s.mp3')"
+```
+
+**Transcribe + time (GPU venv, repo root `backend/`):**
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.caption_generator import _whisper_word_timings, _resolve_whisper_config; print(_resolve_whisper_config()); t=time.time(); w=_whisper_word_timings(r'assets\voice_cache\voice_free_5c6c65d89d62dc0f.wav'); print(f'transcribe_s={time.time()-t:.1f} words={len(w)}')"
+```
+
+**VRAM:** in a second PowerShell window during the run, sample every
+2 s (`nvidia-smi --query-gpu=memory.used --format=csv,noheader`)
+and record the peak; or use the Gate 9 `sample_vram.py` harness when
+it lands. Faster-whisper runs alone here (no other model resident).
+
+**float16 vs int8 on CUDA (the deferred in-gate measurement):**
+run the same fixture twice through the loader with an explicit
+compute type and compare transcribe time at equal word-timing
+accuracy (same word count/order, per-word starts within 0.15 s):
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.caption_generator import _get_faster_whisper_model; m=_get_faster_whisper_model('small','cuda','float16'); t=time.time(); s,_=m.transcribe(r'assets\voice_cache\voice_free_5c6c65d89d62dc0f.wav', word_timestamps=True); print(f'float16 transcribe_s={time.time()-t:.1f}')"
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.caption_generator import _get_faster_whisper_model; m=_get_faster_whisper_model('small','cuda','int8'); t=time.time(); s,_=m.transcribe(r'assets\voice_cache\voice_free_5c6c65d89d62dc0f.wav', word_timestamps=True); print(f'int8 transcribe_s={time.time()-t:.1f}')"
+```
+
+(Time the `transcribe` call only — the single-slot model cache
+reloads on a compute-type change, so load time is not comparable.
+Pick the faster at equal accuracy; record the winner and both times
+in the Gate 9 report. If `int8` wins, the `float16` default in
+`caption_generator.py` changes then, with the numbers as evidence.)
+
+**Also still to verify on the laptop:** real base-vs-small parity
+(same fixture, CPU `base` vs GPU `small`: word count/order
+identical, per-word starts within 0.15 s) — the VM parity test
+mocks the small side because the `small` weights are absent here.
+
 ## Unverified (laptop-only)
 
 - Gate 0 smoke test (S1–S6) is UNVERIFIED — the torch pin
@@ -133,3 +201,7 @@ gets 429 + `Retry-After: 60`. Default stays 1 concurrent render.
 - All GPU behaviour on this VM is the no-GPU path (`available:
   False`); real CUDA, NVENC, SDXL, Wan and benchmark numbers are
   laptop-only (Gates 3–9).
+- Gate 3 float16-vs-int8 on CUDA: UNMEASURED here, procedure above.
+  Real GPU `small` transcription and real base-vs-small parity:
+  UNVERIFIED (the `small` weights — 486 MB — are absent from this
+  VM; only tokenizer blobs are cached).
