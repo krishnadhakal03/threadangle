@@ -1,8 +1,9 @@
 """Gate 3 — migration runner tests (Phase 1, task 1.3; acceptance A8).
 
-Covers backend/migrations/runner.py + 0001_baseline.sql:
-  * 0001 applies to a copy of the Phase 0 baseline snapshot (schema still
-    exactly matches models.py, user_version becomes 1);
+Covers backend/migrations/runner.py + 0001_baseline.sql and
+0002_job_persistence.sql (Gate 4):
+  * 0001 + 0002 apply to a copy of the Phase 0 baseline snapshot (schema
+    still exactly matches models.py, user_version becomes 2);
   * 0001 builds a fresh empty DB whose schema matches models.py;
   * an old-schema copy (columns dropped) gains exactly the missing columns;
   * re-running the runner is a no-op;
@@ -155,6 +156,14 @@ def _dump_hash(db_path: Path) -> str:
         conn.close()
 
 
+def _dump_lines(db_path: Path) -> list[str]:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return list(conn.iterdump())
+    finally:
+        conn.close()
+
+
 def _seeded_db(db_path: Path) -> dict:
     """Build a DB with create_all + a few rows touching the newest columns."""
     from sqlalchemy import create_engine
@@ -236,23 +245,52 @@ def _boot_env(db_path: Path) -> dict:
 def test_0001_applies_to_snapshot_copy(tmp_path):
     db_path = _snapshot_copy(tmp_path)
     assert _user_version(db_path) == 0
-    before = _dump_hash(db_path)
+    before_lines = _dump_lines(db_path)
 
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 1
-    assert report["applied"] == ["0001_baseline.sql"]
-    assert _user_version(db_path) == 1
+    assert report["current_version"] == 2
+    assert report["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
+    assert _user_version(db_path) == 2
     # Schema still exactly matches models.py (names + types).
     model = _model_columns()
     actual = _db_columns(db_path)
     assert sorted(actual) == sorted(model)
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
-    # No rows were touched and the schema+data dump is byte-identical:
-    # the ONLY change is the user_version stamp (not part of the dump).
-    assert _dump_hash(db_path) == before
+    # 0001 is a no-op on this snapshot (schema already matched), but 0002
+    # genuinely adds columns, so the dump MUST change — by exactly the
+    # 0002 additions and nothing else: the CREATE TABLE lines for
+    # generations and batch_jobs are replaced by versions carrying the new
+    # columns, plus the one new CREATE UNIQUE INDEX line. No row and no
+    # other table/index may differ (user_version is not part of the dump).
+    after_lines = _dump_lines(db_path)
+    removed = [line for line in before_lines if line not in after_lines]
+    added = [line for line in after_lines if line not in before_lines]
+    assert len(removed) == 2, removed
+    assert all(
+        line.startswith("CREATE TABLE generations")
+        or line.startswith("CREATE TABLE batch_jobs")
+        for line in removed
+    )
+    assert len(added) == 3, added
+    assert any(
+        line.startswith("CREATE TABLE generations")
+        and "progress_json" in line
+        and "current_stage" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE TABLE batch_jobs")
+        and "idempotency_key" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE UNIQUE INDEX")
+        and "ix_batch_jobs_user_idempotency" in line
+        for line in added
+    )
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         for table in model:
@@ -264,14 +302,16 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 1
-    assert report["applied"] == ["0001_baseline.sql"]
+    assert report["current_version"] == 2
+    assert report["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
     model = _model_columns()
     actual = _db_columns(db_path)
     assert sorted(actual) == sorted(model)
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
-    assert len(_db_indexes(db_path)) == 18
+    # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
+    # from 0002.
+    assert len(_db_indexes(db_path)) == 19
 
 
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
@@ -285,7 +325,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 1
+    assert report["current_version"] == 2
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -328,16 +368,16 @@ def test_rerun_is_noop(tmp_path):
     db_path = tmp_path / "twice.db"
     _seeded_db(db_path)
     first = run_migrations(db_path)
-    assert first["applied"] == ["0001_baseline.sql"]
+    assert first["applied"] == ["0001_baseline.sql", "0002_job_persistence.sql"]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 1
-    assert second["current_version"] == 1
+    assert second["previous_version"] == 2
+    assert second["current_version"] == 2
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 1
+    assert _user_version(db_path) == 2
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -494,7 +534,8 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert result.returncode == 0, result.stderr[-2000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout
     assert "migration 0001_baseline.sql applied" in result.stderr
-    assert _user_version(db_path) == 1
+    assert "migration 0002_job_persistence.sql applied" in result.stderr
+    assert _user_version(db_path) == 2
     assert sorted(_db_columns(db_path)) == sorted(_model_columns())
 
 

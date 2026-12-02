@@ -103,6 +103,17 @@ class Generation(Base):
     # Batch generation metadata
     batch_id = Column(String, nullable=True, index=True)
     topic = Column(String, nullable=True)
+    # Durable job progress (Phase 1, Gate 4): the single-video preview
+    # worker writes its real progress here so it survives a restart and
+    # GET /api/jobs/{id} (and /video/progress/{id}) can report it from the
+    # DB instead of the in-memory _task_progress dict. progress_json is a
+    # JSON object {"percent": int, "message": str, "step": str,
+    # "updated_at": str}; current_stage is the short stage label
+    # ("init" | "tts" | "stock" | "render" | "runway" | "saving" |
+    # "done" | "error"). Both are NULL until the worker first reports.
+    # Never fabricate a value here: NULL means "no progress reported yet".
+    progress_json = Column(Text, nullable=True)
+    current_stage = Column(String, nullable=True)
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
@@ -210,10 +221,17 @@ class BatchJob(Base):
     total_videos = Column(Integer, default=0)
     completed_videos = Column(Integer, default=0)
     failed_videos = Column(Integer, default=0)
-    status = Column(String, default="queued")            # queued|processing|done|failed
+    status = Column(String, default="queued")            # queued|processing|done|failed|cancelled
     niche = Column(String, nullable=True)
     topics_json = Column(Text, nullable=True)            # JSON list of topic strings
     error_message = Column(Text, nullable=True)
+    # Idempotency key (Phase 1, Gate 4): an optional client-supplied key
+    # (Idempotency-Key header on POST /api/batch/generate). A second submit
+    # with the same key for the same user returns the original batch
+    # instead of creating a duplicate job. NULL when the client sends no
+    # key; uniqueness is enforced by ix_batch_jobs_user_idempotency
+    # (migration 0002). NULLs never collide under SQLite UNIQUE semantics.
+    idempotency_key = Column(String, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     completed_at = Column(DateTime, nullable=True)
 

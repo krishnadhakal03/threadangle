@@ -265,10 +265,40 @@ def test_restored_copy_boots_and_serves_health(tmp_path):
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout
-    # The boot migrates the restored copy (user_version 0 -> 1) and the
-    # seeded rows survive the boot untouched.
-    assert _user_version(restored) == 1
-    assert _table_rows(restored) == rows_before
+    # The boot migrates the restored copy (user_version 0 -> 2: 0001 +
+    # 0002). Every seeded row survives the boot — except the one
+    # non-terminal batch row, which startup recovery (Gate 4) honestly
+    # marks failed: the backup was taken mid-batch, so that batch can
+    # never complete and must not stay "processing" forever.
+    assert _user_version(restored) == 2
+    rows_after = _table_rows(restored)
+    assert rows_after.keys() == rows_before.keys()
+    for table, rows in rows_before.items():
+        if table != "batch_jobs":
+            assert rows_after[table] == rows, table
+    assert len(rows_after["batch_jobs"]) == 1
+    conn = sqlite3.connect(f"file:{restored}?mode=ro", uri=True)
+    try:
+        job = conn.execute(
+            "SELECT user_id, total_videos, completed_videos, failed_videos, "
+            "status, niche, topics_json, error_message, completed_at, "
+            "idempotency_key FROM batch_jobs WHERE id='job-1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    # Same row, same counters — only status/error/completed_at changed.
+    assert job[:8] == (
+        1,
+        2,
+        1,
+        0,
+        "failed",
+        "fitness",
+        '["a", "b"]',
+        "Orphaned: server restarted during generation. Please re-submit.",
+    )
+    assert job[8] is not None  # completed_at stamped by recovery
+    assert job[9] is None  # no idempotency key on the seeded row
 
 
 def test_backup_prunes_old_backups(tmp_path):
