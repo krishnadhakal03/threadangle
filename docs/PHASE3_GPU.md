@@ -52,7 +52,10 @@ there is "available: False with a reason", never an exception.
    local-image → motion-plate → cloud-hero; the cap counts
    motion-plate scenes only.
 4. **Gate 6 — Real-ESRGAN** (conditional): only if it wins ≥ 2 of 3
-   on the phone side-by-side bar vs ffmpeg lanczos.
+   on the phone side-by-side bar vs ffmpeg lanczos. DORMANT Dec 2,
+   2026 — the tier code + tests landed on this VM, the bar is
+   PENDING (laptop-only), lanczos stays the live path. See the
+   Gate 6 section below.
 5. **Gate 7 — Kokoro TTS** (conditional): only if it ties/beats Edge
    TTS in the blind listen and the user picks it blind.
 6. **Gate 8 — Wan 2.1 1.3B video** (experimental, last, not
@@ -172,6 +175,7 @@ job — the scheduler's `Semaphore(1)` is the enforcement.
 | `LOCAL_MODEL_ALLOW_DOWNLOAD` | `0` | Model downloads need explicit approval with the size shown first |
 | `VIDEO_ENCODER` | `auto` | `auto` (NVENC when available) / `cpu` (force libx264) |
 | `WHISPER_MODEL_DIR` | `C:\AI\models\whisper` (laptop) | Where faster-whisper weights live; absent file = refusal, never a silent download (Gate 3) |
+| `REALESRGAN_ENABLED` | `0` | Gate 6; `1` ONLY after the bar passes AND the registry record is `adopted: true` — either alone keeps lanczos |
 | `KOKORO_ENABLED` / `KOKORO_VOICE` | `0` / `af_heart` | Gate 7; off until adopted |
 
 ## Model paths (laptop)
@@ -353,6 +357,126 @@ silently widen the bar. Options then are fewer steps (15), a
 smaller size, or dropping the fp8 cast; the Gate 9 report decides
 with the numbers.
 
+## Gate 6 — Real-ESRGAN (conditional, DORMANT) + bar and micro-benchmark procedures (LAPTOP-ONLY)
+
+**Status Dec 2, 2026: DORMANT — code + tests landed on this VM,
+decision PENDING, lanczos is the live path.** Nothing below was
+measured on this VM (no CUDA, no realesrgan, no model file, and
+SDXL cannot generate plates here). Run it verbatim on the laptop
+and record the numbers + the bar result in the Gate 9 benchmark
+report and the Phase 3 delivery report.
+
+**The bar (agreed BEFORE the work, not after — plan §4 Gate 6,
+verbatim):** "Side-by-side phone test on 3 plates (SDXL 1024×1024
+→ 1080×1920): Real-ESRGAN vs ffmpeg lanczos, same source, same
+phone, phone-frame overlay on. Real-ESRGAN wins on **≥ 2 of 3**
+(visible detail, no shimmer, no artifacts). If it does not win,
+the gate is SKIPPED, the tier is not wired in, and the delivery
+report records the bar result."
+
+**Recorded deviation from the plan's letter.** The plan says the
+files are created "only if the bar is met". The bar can only run
+on the laptop, so Gate 6 on this VM built the tier code + tests
+(structure-verified, mocked model) and left it DORMANT behind an
+explicit adoption flag that defaults OFF — the code exists but is
+not adopted and cannot run until the bar passes on the laptop.
+This is deliberate and recorded, not silent: the live path is
+unchanged (lanczos), and the decision is PENDING, not adopted.
+
+**Dormant-flag design (two keys, both must turn).** The render
+worker upscales through `utils.local_upscale.upscale_plate`, which
+runs Real-ESRGAN ONLY when `upscale_enabled()` is true, i.e. BOTH
+`REALESRGAN_ENABLED=1` (env, default `0`) AND the registry record
+`realesrgan-x4plus` has `adopted: true` in
+`backend/models.local.yaml` (currently `false`). Either one alone
+keeps lanczos. With the tier enabled and the model file absent,
+the worker refuses naming the approved M4 download command —
+never a silent lanczos substitution.
+
+**The 3 bar plates (exact — the fixture is also
+`GATE6_BAR` in `backend/utils/local_upscale.py`):**
+
+| Plate | Prompt | Seed | `run_id` |
+|---|---|---|---|
+| plate-1 | `a fit older adult standing up from a chair in a bright living room, natural light, photorealistic, full body` | `20261202` | `bench-sdxl` |
+| plate-2 | `close-up of weathered hands gripping a wooden chair arm, warm afternoon light, photorealistic, detailed skin texture` | `20261203` | `bench-esrgan-2` |
+| plate-3 | `an older adult walking down a bright hallway toward the camera, photorealistic, full body, natural light` | `20261204` | `bench-esrgan-3` |
+
+Plate 1 is the Gate 5 benchmark plate (same prompt + seed).
+Plate 2 is detail-dense (hands + skin texture — where an upscaler
+earns its keep or invents artifacts). Plate 3 is a full-body
+walking shot (where shimmer on edges would show).
+
+**Prerequisite (do first, record the result):** the M4 file is
+present — `C:\AI\models\realesrgan\RealESRGAN_x4plus.pth`
+(67 MB). Reading note on the plan's "download only on a win":
+the 67 MB download is the bar's INPUT — the bar cannot run
+without the model — so the download happens to RUN the bar; what
+is win-gated is ADOPTION (flag + registry), not the download.
+With the file moved aside, `upscale_with_realesrgan` must refuse
+naming `huggingface-cli download amd/realesrgan-x4plus
+RealESRGAN_x4plus.pth`; then restore the file.
+
+**Bar procedure (same laptop session):**
+
+1. Generate the 3 plates with SDXL (Gate 5 procedure — same
+   prompt + seed + `run_id` per plate above). Each lands as
+   `backend\generated_videos\<run_id>\sdxl_<idx>_<seed>.png`
+   (1024×1024).
+2. For each plate, produce BOTH 1080×1920 versions through the
+   module seam (NOT by flipping the live flag early — the flag
+   flips only after a win):
+   ```powershell
+   cd backend
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_upscale import upscale_plate_lanczos; from pathlib import Path; upscale_plate_lanczos(Path(r'generated_videos\bench-sdxl\sdxl_0_20261202.png'), Path(r'generated_videos\bench-esrgan\sdxl_0_lanczos.png'))"
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_upscale import upscale_with_realesrgan; from pathlib import Path; print(upscale_with_realesrgan(Path(r'generated_videos\bench-sdxl\sdxl_0_20261202.png'), Path(r'generated_videos\bench-esrgan\sdxl_0_realesrgan.png')))"
+   ```
+   (Repeat for plates 2 and 3 with their paths; the second call
+   loads the real model and prints the method — record it.)
+3. Phone test: same phone, phone-frame overlay on, the two
+   versions of each plate side by side. Judge each plate on
+   visible detail, shimmer, artifacts. Record the winner per
+   plate (`realesrgan` / `lanczos` / `tie`) + notes + phone model
+   + date in `GATE6_BAR` and in the Gate 9 report.
+4. **Decision:** Real-ESRGAN wins ≥ 2 of 3 → ADOPTED: flip
+   `adopted: true` on `realesrgan-x4plus` in
+   `backend/models.local.yaml`, set `REALESRGAN_ENABLED=1` in the
+   laptop `.env`, and re-render one shot plan with a local-image
+   scene end-to-end to confirm the live path uses it (the render
+   log prints `upscale=realesrgan`). Otherwise → SKIPPED: the
+   tier stays dormant, the flag stays `0`, `adopted` stays
+   `false`, and the delivery report records the bar result
+   (which plates, why). No silent adoption, no silent drop.
+
+**Micro-benchmark (Gate 9 input — same session, plate 1):**
+pass bars (plan §6): **< 30 s/image, VRAM < 4 GB**
+(1024×1024 → 1080×1920, tiled). Nothing was measured on this VM;
+run it verbatim and record the numbers in the Gate 9 report.
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.local_upscale import upscale_with_realesrgan; from pathlib import Path; t=time.time(); p,m=upscale_with_realesrgan(Path(r'generated_videos\bench-sdxl\sdxl_0_20261202.png'), Path(r'generated_videos\bench-esrgan\bench_1.png')); print(f'upscale_s={time.time()-t:.1f} method={m} path={p}')"
+```
+
+(Time the `upscale_with_realesrgan` call — the first run includes
+the model load; run it twice and record BOTH times, using the
+second (warm) run against the < 30 s bar. Record the log lines
+too: which tile size succeeded and whether the OOM ladder fired —
+both are in the `[LOCAL_UPSCALE]` log.)
+
+**VRAM:** in a second PowerShell window during the run, sample
+every 2 s (`nvidia-smi --query-gpu=memory.used
+--format=csv,noheader`) and record the peak; or use the Gate 9
+`sample_vram.py` harness when it lands. Real-ESRGAN runs alone
+here (no other model resident). The peak must be < 4 GB.
+
+**If the pass bar fails:** record the numbers (upscale time, peak
+VRAM, which tile size the ladder settled on) — a miss does not
+silently widen the bar. Options then are a smaller tile (256) or
+accepting lanczos; the Gate 9 report decides with the numbers.
+A micro-benchmark miss does not by itself fail the bar — the bar
+is the visual test — but both numbers go in the report.
+
 ## Unverified (laptop-only)
 
 - Gate 0 smoke test (S1–S6) is UNVERIFIED — the torch pin
@@ -365,3 +489,10 @@ with the numbers.
   Real GPU `small` transcription and real base-vs-small parity:
   UNVERIFIED (the `small` weights — 486 MB — are absent from this
   VM; only tokenizer blobs are cached).
+- Gate 6 Real-ESRGAN: DORMANT, bar PENDING (laptop-only phone
+  test on the 3 plates in `GATE6_BAR`). No real upscale was run
+  here — realesrgan/torch are not installed and the M4 file is
+  absent; every upscale in the tests uses an injected fake
+  enhancer, and every real file produced here is a PIL fixture
+  upscaled by ffmpeg lanczos. First real proof is the procedure
+  in the Gate 6 section above.
