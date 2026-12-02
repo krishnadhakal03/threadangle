@@ -215,3 +215,44 @@ is never pruned.
 **Export bundle (one download):**
 `GET /api/generate/video/{generation_id}/export-bundle` — a zip
 of MP4 + thumbnail + metadata JSON.
+
+## Phase 4 — Quality evaluation (Gate 5) + integration (Gate 6)
+
+Full notes: `docs/PHASE4_QUALITY.md` (checks, blocking, override),
+`docs/PHASE4_RELIABILITY.md` (worker decision, lockfile/TMPDIR,
+export bundle), `docs/PHASE4_REMOTION_BENCHMARK.md` (benchmark
+spec + laptop runbook).
+
+**Remotion benchmark decision: PENDING.** Gate 1 runs on the OMEN
+only — the three-pipeline comparison (FFmpeg-only vs
+Remotion-only vs Remotion+FFmpeg) has not run and no ADOPT /
+ADOPT-PARTIAL / REJECT decision exists. Until it does, FFmpeg is
+the only render path, Gates 3–4 (Remotion integration + templates)
+do not start, and the Remotion half of the end-to-end test (title
+card + kinetic captions, phone-frame QA) is UNVERIFIED. The Gate 6
+end-to-end run on this VM proves the ffmpeg-only path only
+(chair-stand Short, mocked Claude/stock, real ffmpeg — see the
+Gate 6 report in
+`~/workspace/threadangle-plan/phase4-gates/gate6-report.md`).
+
+**QA report (Gate 5):** every shot-plan render writes a QA report
+to the Generation (`generations.qa_report_json`, migration 0009)
+before the plan is marked `done`. Technical checks T1–T8 block
+export (the export-bundle endpoint refuses with 409 naming the
+failed checks); creative checks C1–C8 flag for review only and
+never block. Read it: `GET /api/creative/shot-plan/{plan_id}/qa-report`
+(read-only). Override one blocked export with a recorded reason:
+`POST /api/creative/shot-plan/{plan_id}/qa-override`
+`{"override_reason": "..."}` — no silent or bulk override. The
+automated report is shown in the Workflow QA panel below the
+manual checklist (kept, not replaced). **A QA score is never a
+promise of views** — every report carries that disclaimer, and
+the suite asserts no report text promises views or performance.
+
+**R7 guard — Remotion allowlist deferred to Gate 3.** The plan
+says Gate 6 extends the R7 guard with a Remotion allowlist, but
+that extension belongs to `backend/utils/remotion_render.py`
+(Gate 3), which does not exist while Gate 1 is PENDING. No
+allowlist was invented for a file that does not exist; the R7
+guard (`backend/tests/test_phase2_no_gpu.py`) still passes as-is,
+and the extension lands when Gate 3 starts. See the Gate 6 report.
