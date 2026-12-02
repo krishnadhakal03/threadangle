@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import List, Optional
 
 
+from utils.gpu_capability import whisper_device
+
+
 # ── Timing constants ──────────────────────────────────────────────────────────
 _SECS_PER_WORD = 0.38     # estimated average reading/speech pace
 _CHUNK_SIZE    = 4        # words per caption line (mobile-friendly)
@@ -879,35 +882,217 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 
 
 # ── Optional faster-whisper integration ──────────────────────────────────────
+# Gate 3 (Phase 3) — faster-whisper GPU tier.
+#
+# Device resolution goes through gpu_capability.whisper_device() (one
+# question, never re-probed here): "cuda" when CUDA is available AND
+# LOCAL_GPU_ENABLED != "off", else "cpu". Model: GPU -> "small",
+# CPU -> "base" (the pre-Gate-3 default, preserved); env
+# FAST_WHISPER_MODEL still overrides the model name on BOTH paths.
+# compute_type: float16 on GPU, int8 on CPU (unchanged).
+#
+# float16-vs-int8 on CUDA was NOT measured in-gate: this VM has no
+# CUDA, so no measurement was possible. float16 is the plan's DEFAULT
+# choice; the measurement is deferred to the laptop (Gate 9
+# micro-benchmark). Never present float16 as measured here.
+#
+# Model cache dir: explicit env WHISPER_MODEL_DIR (laptop default
+# C:\AI\models\whisper; this VM default ~/.cache/huggingface). NO
+# silent first-use download: if the weights are absent, the loader
+# REFUSES with a RuntimeError naming the approved download command.
+# Every WhisperModel construction also passes local_files_only=True,
+# so the library itself can never reach the network either.
 _FW_MODEL = None
-_FW_MODEL_NAME = None
+_FW_MODEL_KEY = None
+
+_WHISPER_GPU_MODEL = "small"
+_WHISPER_CPU_MODEL = "base"
+_WHISPER_GPU_COMPUTE_TYPE = "float16"
+_WHISPER_CPU_COMPUTE_TYPE = "int8"
+# Approved download sizes (plan §5 M1/M2) for the refusal message.
+_WHISPER_MODEL_SIZES_MB = {"small": 486, "base": 142}
 
 
-def _get_faster_whisper_model(model_name: str):
-    """Load and cache the faster-whisper model at module scope (never reload per call)."""
-    global _FW_MODEL, _FW_MODEL_NAME
-    name = (model_name or "base").strip() or "base"
-    if _FW_MODEL is not None and _FW_MODEL_NAME == name:
+def _whisper_model_dir() -> Path:
+    """Where faster-whisper weights live.
+
+    Explicit ``WHISPER_MODEL_DIR`` wins; otherwise the laptop default
+    ``C:\\AI\\models\\whisper`` on Windows, ``~/.cache/huggingface``
+    elsewhere (this VM; ``HF_HOME`` honoured when set). The dir is a
+    model ROOT, not one model's folder: it may hold per-model subdirs
+    (the manifest's ``--local-dir`` layout) and/or an HF hub cache.
+    """
+    raw = (os.getenv("WHISPER_MODEL_DIR", "") or "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    if os.name == "nt":
+        return Path(r"C:\AI\models\whisper")
+    hf_home = (os.getenv("HF_HOME", "") or "").strip()
+    if hf_home:
+        return Path(os.path.expanduser(hf_home))
+    return Path.home() / ".cache" / "huggingface"
+
+
+def _whisper_repo_id(model_name: str) -> str:
+    """HF repo id for a model name (``base`` -> Systran/faster-whisper-base)."""
+    name = (model_name or "").strip()
+    if "/" in name:
+        return name
+    return f"Systran/faster-whisper-{name}"
+
+
+def _find_whisper_model_files(model_name: str, model_dir: Path):
+    """Locate installed weights for ``model_name`` under ``model_dir``.
+
+    Three layouts are accepted (all produced by approved commands):
+      1. direct: ``<model_dir>/<name>/model.bin`` — from the manifest's
+         ``huggingface-cli download <repo> --local-dir <model_dir>/<name>``.
+      2. HF hub cache: ``<hub>/models--Systran--faster-whisper-<name>/
+         snapshots/*/model.bin`` where ``<hub>`` is ``<model_dir>/hub``
+         or ``<model_dir>`` itself (``download_root`` is the hub dir).
+      3. an explicit model path (``FAST_WHISPER_MODEL`` naming a dir
+         that holds ``model.bin``).
+
+    Returns ``(load_arg, download_root)`` for the ``WhisperModel``
+    constructor — ``load_arg`` is the path or size name, ``download_root``
+    the hub dir (``None`` for a direct path) — or ``(None, None)``
+    when the weights are absent in every layout.
+    """
+    name = (model_name or "").strip()
+    if not name:
+        return None, None
+    # Layout 3: an explicit directory path.
+    as_path = Path(os.path.expanduser(name))
+    if as_path.is_dir() and (as_path / "model.bin").is_file():
+        return name, None
+    # Layout 1: direct <model_dir>/<name>/model.bin.
+    direct = model_dir / name / "model.bin"
+    if direct.is_file():
+        return str(model_dir / name), None
+    # Layout 2: HF hub cache under <model_dir>/hub or <model_dir>.
+    repo_dir = "models--" + _whisper_repo_id(name).replace("/", "--")
+    for hub_root in (model_dir / "hub", model_dir):
+        snapshots = hub_root / repo_dir / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        for snap in sorted(snapshots.iterdir()):
+            if (snap / "model.bin").is_file():
+                return name, str(hub_root)
+    return None, None
+
+
+def _whisper_missing_message(model_name: str, model_dir: Path) -> str:
+    """Refusal message: names the approved download command, no download."""
+    name = (model_name or "").strip()
+    repo = _whisper_repo_id(name)
+    short = name.rsplit("/", 1)[-1].replace("faster-whisper-", "") or name
+    size = _WHISPER_MODEL_SIZES_MB.get(short)
+    size_note = f" ({size} MB)" if size else ""
+    return (
+        f"faster-whisper model '{name}' is not installed under "
+        f"{model_dir}. No download was attempted (models are never "
+        f"downloaded silently). Download it with the approved command"
+        f"{size_note}: huggingface-cli download {repo} "
+        f"--local-dir {model_dir / short} "
+        f"then retry. (Set WHISPER_MODEL_DIR if the weights live elsewhere.)"
+    )
+
+
+def _resolve_whisper_config() -> dict:
+    """Device + model + compute_type for this machine (Gate 3).
+
+    Device comes from ``gpu_capability.whisper_device()``. Model:
+    ``FAST_WHISPER_MODEL`` wins when set; else ``"small"`` on CUDA,
+    ``"base"`` on CPU. compute_type: ``float16`` on CUDA (plan default
+    — measurement deferred to the laptop, Gate 9), ``int8`` on CPU.
+    """
+    info = whisper_device()
+    device = info.get("device", "cpu")
+    env_model = (os.getenv("FAST_WHISPER_MODEL", "") or "").strip()
+    if env_model:
+        model = env_model
+    elif device == "cuda":
+        model = _WHISPER_GPU_MODEL
+    else:
+        model = _WHISPER_CPU_MODEL
+    compute_type = (
+        _WHISPER_GPU_COMPUTE_TYPE if device == "cuda" else _WHISPER_CPU_COMPUTE_TYPE
+    )
+    return {
+        "model": model,
+        "device": device,
+        "compute_type": compute_type,
+        "reason": info.get("reason", ""),
+    }
+
+
+def _get_faster_whisper_model(
+    model_name: str | None = None,
+    device: str | None = None,
+    compute_type: str | None = None,
+):
+    """Load and cache the faster-whisper model at module scope (never reload per call).
+
+    With no arguments the device/model/compute_type are resolved via
+    :func:`_resolve_whisper_config` (GPU -> small/float16, CPU ->
+    base/int8, ``FAST_WHISPER_MODEL`` override wins). The cache is
+    keyed on (model, device, compute_type, load target), so a CPU
+    ``base`` and a CUDA ``base`` are different entries — the old
+    name-only key could have returned a CPU-loaded model to a GPU
+    caller.
+
+    Raises ``RuntimeError`` naming the approved download command when
+    the weights are absent — never a silent download. Callers
+    (``generate_ass_captions`` / ``generate_ass_from_scenes``) keep
+    their pre-existing contract: they catch this, log the message,
+    and fall back to estimated timings.
+    """
+    global _FW_MODEL, _FW_MODEL_KEY
+    config = _resolve_whisper_config()
+    name = ((model_name or config["model"]) or "base").strip() or "base"
+    use_device = (device or config["device"] or "cpu").strip() or "cpu"
+    use_compute = (compute_type or config["compute_type"] or "int8").strip() or "int8"
+
+    model_dir = _whisper_model_dir()
+    load_arg, download_root = _find_whisper_model_files(name, model_dir)
+    if load_arg is None:
+        raise RuntimeError(_whisper_missing_message(name, model_dir))
+
+    key = (name, use_device, use_compute, load_arg, download_root)
+    if _FW_MODEL is not None and _FW_MODEL_KEY == key:
         return _FW_MODEL
 
     from faster_whisper import WhisperModel  # type: ignore
 
-    _FW_MODEL = WhisperModel(
-        name,
-        device="cpu",
-        compute_type="int8",
+    print(
+        f"[WHISPER] loading model={name} device={use_device} "
+        f"compute_type={use_compute} dir={model_dir} "
+        f"reason={config.get('reason', '')}"
     )
-    _FW_MODEL_NAME = name
+    kwargs: dict = {
+        "device": use_device,
+        "compute_type": use_compute,
+        "local_files_only": True,
+    }
+    if download_root is not None:
+        kwargs["download_root"] = download_root
+    _FW_MODEL = WhisperModel(load_arg, **kwargs)
+    _FW_MODEL_KEY = key
     return _FW_MODEL
 
 
 def _whisper_word_timings(audio_path: str, start_offset: float = 0.0) -> List[dict]:
     """
     Use faster-whisper for word timestamps.
-    Model is cached at module scope. Default model comes from FAST_WHISPER_MODEL (default: base).
+    Model is cached at module scope. Device/model/compute_type come
+    from _resolve_whisper_config() (Gate 3): GPU -> small/float16,
+    CPU -> base/int8, FAST_WHISPER_MODEL override wins on both paths.
+    Timings come from the model, never estimated.
     """
-    model_name = os.getenv("FAST_WHISPER_MODEL", "base").strip() or "base"
-    model = _get_faster_whisper_model(model_name)
+    config = _resolve_whisper_config()
+    model = _get_faster_whisper_model(
+        config["model"], config["device"], config["compute_type"]
+    )
 
     timings: List[dict] = []
     segments, _info = model.transcribe(
