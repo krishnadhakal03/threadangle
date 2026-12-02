@@ -964,7 +964,7 @@ async def test_paid_tts_records_real_chars_in_video_free(scratch_db, tmp_path, m
 
 def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
     """0003 applies to a copy of the Phase 0 snapshot (user_version
-    0 -> 8 via the full chain — Gate 1 appended 0004 after 0003,
+    0 -> 9 via the full chain — Gate 1 appended 0004 after 0003,
     Phase 3 Gate 1 appended 0005 after 0004, Phase 4 Gates 0–2
     appended 0006–0008),
     re-running is a no-op, and CostLedger + JobEvents are usable
@@ -987,10 +987,11 @@ def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
-    assert _user_version(db_path) == 8
+    assert _user_version(db_path) == 9
     assert run_migrations(db_path)["applied"] == []
-    assert _user_version(db_path) == 8
+    assert _user_version(db_path) == 9
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker as sync_sessionmaker

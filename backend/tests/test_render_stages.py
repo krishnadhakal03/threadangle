@@ -242,11 +242,11 @@ def test_classify_stage_times_buckets_gate2_stages():
 
 @pytest.fixture
 def staged_db(tmp_path):
-    """File DB with migrations 0001–0008 (WAL, like the app engine),
+    """File DB with migrations 0001–0009 (WAL, like the app engine),
     an owner user, and the async session factory for the worker."""
     db_path = tmp_path / "gate2_render.db"
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     # WAL, like the app engine (database.py): the worker records
     # stage rows on a separate sqlite3 connection while async
     # sessions are open — without WAL the writer would block on the
@@ -455,7 +455,7 @@ class _FakeSampler:
 def bench_db(tmp_path):
     db_path = tmp_path / "bench.db"
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     return db_path
 
 

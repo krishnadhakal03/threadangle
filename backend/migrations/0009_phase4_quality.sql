@@ -1,0 +1,41 @@
+-- 0009_phase4_quality.sql — Phase 4, Gate 5 (quality evaluation).
+-- Part 4 of the plan Appendix C migration: the QA report storage —
+-- ``generations.qa_report_json`` (nullable text: the full QA report
+-- as JSON, one row per generation).
+--
+-- WHY A NEW FILE, NOT AN EXTENSION OF 0007: backend/migrations/runner.py
+-- is whole-file versioned — files with a version <= PRAGMA user_version
+-- are skipped and NEVER revisited (run_migrations_on_connection:
+-- "if version <= previous: ... continue"). Gate 0 already applied 0007
+-- (and Gate 2 applied 0008) on this VM's DB (user_version 8), so
+-- appending part 4 to 0007_phase4_quality.sql would silently never
+-- apply on any DB that already ran Gate 0. Part 4 therefore lives here
+-- as 0009, and user_version advances 8 -> 9. This is the same
+-- established pattern Gate 2 used for part 2 (0008), and the same
+-- deliberate deviation from the plan's "extend 0007" wording, recorded
+-- in the Gate 5 report with this reason.
+--
+-- WHY A COLUMN, NOT A qa_reports TABLE: the plan's own decision
+-- stands — one row per generation is enough; the report JSON lives on
+-- the Generation row and nothing new is indexed. A second table would
+-- store the same data twice. No new table is created here.
+--
+-- Rules (same as 0001–0008, enforced by backend/migrations/runner.py):
+--   * idempotent: the runner checks PRAGMA table_info before any
+--     ALTER TABLE ... ADD COLUMN and skips a column that already
+--     exists. Re-running the runner after user_version = 9 applies
+--     nothing.
+--   * additive only: no DROP, no data deletion, no constraint removal.
+--
+-- Column notes (plan Gate 5):
+--   * qa_report_json is nullable TEXT: NULL until a render writes a
+--     QA report (Gate 5 worker success path). The JSON is the report
+--     from backend/utils/quality_evaluator.py: version, technical
+--     checks T1–T8, creative checks C1–C8, export_blocked, and — when
+--     a blocked export is overridden — overridden_by, override_reason
+--     and override_at. The column is also the ORM field
+--     Generation.qa_report_json in backend/models.py, so the migrated
+--     schema still exactly matches models.py (no migration-only-table
+--     exemption is needed for this gate).
+
+ALTER TABLE generations ADD COLUMN qa_report_json TEXT;

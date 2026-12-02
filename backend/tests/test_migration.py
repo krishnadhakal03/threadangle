@@ -301,7 +301,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
@@ -311,8 +311,9 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
-    assert _user_version(db_path) == 8
+    assert _user_version(db_path) == 9
     # Schema still exactly matches models.py (names + types).
     _assert_schema_matches_models(db_path)
     # 0001 is a no-op on this snapshot (schema already matched), but
@@ -341,6 +342,13 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         line.startswith("CREATE TABLE generations")
         and "progress_json" in line
         and "current_stage" in line
+        for line in added
+    )
+    # Phase 4, Gate 5 (migration 0009): the generations line also
+    # carries the QA report column.
+    assert any(
+        line.startswith("CREATE TABLE generations")
+        and "qa_report_json" in line
         for line in added
     )
     assert any(
@@ -456,7 +464,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
@@ -466,6 +474,7 @@ def test_0001_builds_fresh_db_matching_models(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
     _assert_schema_matches_models(db_path)
     # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
@@ -488,7 +497,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -540,16 +549,17 @@ def test_rerun_is_noop(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 8
-    assert second["current_version"] == 8
+    assert second["previous_version"] == 9
+    assert second["current_version"] == 9
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 8
+    assert _user_version(db_path) == 9
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -713,7 +723,8 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert "migration 0006_benchmark_runs.sql applied" in result.stderr
     assert "migration 0007_phase4_quality.sql applied" in result.stderr
     assert "migration 0008_phase4_reliability.sql applied" in result.stderr
-    assert _user_version(db_path) == 8
+    assert "migration 0009_phase4_quality.sql applied" in result.stderr
+    assert _user_version(db_path) == 9
     _assert_schema_matches_models(db_path)
 
 
@@ -725,7 +736,7 @@ def test_0004_hook_sets_round_trip(tmp_path):
 
     db_path = tmp_path / "hooksets.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine
@@ -798,7 +809,7 @@ def test_0004_shot_plan_round_trip(tmp_path):
     unmatched, approved/user_edited False) and reads them back."""
     db_path = tmp_path / "shotplans.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine

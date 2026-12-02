@@ -117,8 +117,8 @@ def test_0006_applies_cleanly_after_0001_to_0005(tmp_path):
 
     # The full dir then applies 0007 + 0008 after it (Phase 4, Gates 0–2).
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["applied"] == ["0007_phase4_quality.sql", "0008_phase4_reliability.sql"]
-    assert report["current_version"] == 8
+    assert report["applied"] == ["0007_phase4_quality.sql", "0008_phase4_reliability.sql", "0009_phase4_quality.sql"]
+    assert report["current_version"] == 9
 
 
 def test_0006_rerun_is_a_noop(tmp_path):
@@ -166,7 +166,8 @@ def test_0006_skips_create_table_when_create_all_already_has_it(tmp_path):
     report = run_migrations(db_path, MIGRATIONS_DIR)
     # create_all leaves user_version at 0, so every migration file
     # stamps (its CREATE TABLE / ADD COLUMN steps are skipped where
-    # the schema already has them); only 0007 + 0008 add anything new.
+    # the schema already has them); only 0007 + 0008 add anything new
+    # (0009 adds qa_report_json, which create_all already built).
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
@@ -176,9 +177,10 @@ def test_0006_skips_create_table_when_create_all_already_has_it(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
-    assert report["current_version"] == 8
-    assert get_user_version(sqlite3.connect(str(db_path))) == 8
+    assert report["current_version"] == 9
+    assert get_user_version(sqlite3.connect(str(db_path))) == 9
     # Re-run stays a no-op.
     assert run_migrations(db_path, MIGRATIONS_DIR)["applied"] == []
 

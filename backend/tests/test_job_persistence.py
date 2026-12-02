@@ -182,14 +182,15 @@ def test_0002_applies_to_snapshot_copy_version_1_to_2(tmp_path):
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
         "0008_phase4_reliability.sql",
+        "0009_phase4_quality.sql",
     ]
     assert second["previous_version"] == 1
-    assert second["current_version"] == 8
-    assert _user_version(db_path) == 8
+    assert second["current_version"] == 9
+    assert _user_version(db_path) == 9
 
     third = run_migrations(db_path)
     assert third["applied"] == []
-    assert third["current_version"] == 8
+    assert third["current_version"] == 9
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -409,8 +410,8 @@ def test_progress_survives_restart_and_orphans_recovered(tmp_path):
     assert result.returncode == 0, result.stderr[-3000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout, result.stdout
     assert "HAS_JOBS_GET True" in result.stdout
-    # Migrations ran on boot (0 -> 8: 0001–0008).
-    assert _user_version(db_path) == 8
+    # Migrations ran on boot (0 -> 9: 0001–0009).
+    assert _user_version(db_path) == 9
 
     # Orphaned Generation rows are failed with the honest reason; the
     # persisted progress payload is intact.

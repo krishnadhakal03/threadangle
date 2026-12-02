@@ -7,7 +7,7 @@ ffprobe in the Gate 0 report, not by pytest — it is too slow
 for the suite):
 
   * migration 0007 part 1 applies cleanly after 0001–0006
-    (user_version 8 with 0008 also applied, the new table present
+    (user_version 9 with 0009 also applied, the new table present
     with every Appendix C column) and re-running the runner is a no-op;
   * ``run_remotion_bench`` records a row (mocked render + mocked
     sampler) with all §6.4 fields present;
@@ -114,10 +114,10 @@ class _StubSampler:
 
 @pytest.fixture
 def bench_db(tmp_path):
-    """Scratch DB with all migrations applied (user_version 8)."""
+    """Scratch DB with all migrations applied (user_version 9)."""
     db_path = tmp_path / "remotion_bench.db"
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 8
+    assert report["current_version"] == 9
     return db_path
 
 
@@ -171,8 +171,8 @@ def test_0007_applies_cleanly_after_0001_to_0006(tmp_path):
     assert _columns(db_path, "remotion_benchmark_runs") == []
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["applied"] == ["0007_phase4_quality.sql", "0008_phase4_reliability.sql"]
-    assert report["current_version"] == 8
+    assert report["applied"] == ["0007_phase4_quality.sql", "0008_phase4_reliability.sql", "0009_phase4_quality.sql"]
+    assert report["current_version"] == 9
     assert _columns(db_path, "remotion_benchmark_runs") == EXPECTED_COLUMNS
 
 
@@ -180,11 +180,11 @@ def test_0007_rerun_is_a_noop(tmp_path):
     """A fully migrated DB re-runs with nothing applied, version unchanged."""
     db_path = tmp_path / "gate0_0007_noop.db"
     first = run_migrations(db_path, MIGRATIONS_DIR)
-    assert first["current_version"] == 8
+    assert first["current_version"] == 9
     second = run_migrations(db_path, MIGRATIONS_DIR)
     assert second["applied"] == []
-    assert second["previous_version"] == 8
-    assert second["current_version"] == 8
+    assert second["previous_version"] == 9
+    assert second["current_version"] == 9
     assert _columns(db_path, "remotion_benchmark_runs") == EXPECTED_COLUMNS
 
 

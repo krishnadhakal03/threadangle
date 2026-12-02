@@ -65,8 +65,8 @@ def test_0005_applies_cleanly_after_0001_to_0004(tmp_path):
     assert "error_message" not in _columns(db_path, "shot_plans")
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["applied"] == ["0005_phase2_followups.sql", "0006_benchmark_runs.sql", "0007_phase4_quality.sql", "0008_phase4_reliability.sql"]
-    assert report["current_version"] == 8
+    assert report["applied"] == ["0005_phase2_followups.sql", "0006_benchmark_runs.sql", "0007_phase4_quality.sql", "0008_phase4_reliability.sql", "0009_phase4_quality.sql"]
+    assert report["current_version"] == 9
     assert "error_message" in _columns(db_path, "shot_plans")
 
 
@@ -74,11 +74,11 @@ def test_0005_rerun_is_a_noop(tmp_path):
     """A fully migrated DB re-runs with nothing applied, version unchanged."""
     db_path = tmp_path / "gate1_0005_noop.db"
     first = run_migrations(db_path, MIGRATIONS_DIR)
-    assert first["current_version"] == 8
+    assert first["current_version"] == 9
     second = run_migrations(db_path, MIGRATIONS_DIR)
     assert second["applied"] == []
-    assert second["previous_version"] == 8
-    assert second["current_version"] == 8
+    assert second["previous_version"] == 9
+    assert second["current_version"] == 9
     assert "error_message" in _columns(db_path, "shot_plans")
 
 
@@ -97,7 +97,7 @@ def test_0005_skips_add_column_when_create_all_already_has_it(tmp_path):
     assert "error_message" in _columns(db_path, "shot_plans")
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 8
-    assert get_user_version(sqlite3.connect(str(db_path))) == 8
+    assert report["current_version"] == 9
+    assert get_user_version(sqlite3.connect(str(db_path))) == 9
     # Re-run stays a no-op.
     assert run_migrations(db_path, MIGRATIONS_DIR)["applied"] == []

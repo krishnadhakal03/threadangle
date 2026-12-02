@@ -114,6 +114,14 @@ class Generation(Base):
     # Never fabricate a value here: NULL means "no progress reported yet".
     progress_json = Column(Text, nullable=True)
     current_stage = Column(String, nullable=True)
+    # Phase 4, Gate 5 (migration 0009): the QA report for this
+    # generation as JSON (backend/utils/quality_evaluator.py) —
+    # technical checks T1–T8, creative checks C1–C8, export_blocked,
+    # and any recorded override (overridden_by / override_reason /
+    # override_at). NULL until a render writes a report; never
+    # fabricated. The plan's decision stands: the report lives on the
+    # Generation row, not in a second table.
+    qa_report_json = Column(Text, nullable=True)
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
