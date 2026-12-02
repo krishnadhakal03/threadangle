@@ -108,9 +108,10 @@ def test_phase3_allowlist_does_not_overlap_phase2_modules():
 
 
 def test_existing_allowlist_files_are_on_the_allowlist():
-    """The Gate 1 Phase 3 modules that exist are all allowlisted —
-    and none of them imports torch at module top level (lazy only),
-    so the backend still boots with no torch installed."""
+    """The Phase 3 modules that exist are all allowlisted — and
+    none of them imports torch at module top level (lazy only), so
+    the backend still boots with no torch installed. Gate 1 created
+    the first three; Gate 4 creates video_encoder.py."""
     existing = [
         BACKEND_DIR / "utils" / name
         for name in PHASE3_GPU_ALLOWLIST
@@ -120,6 +121,7 @@ def test_existing_allowlist_files_are_on_the_allowlist():
         "gpu_capability.py",
         "gpu_scheduler.py",
         "model_registry.py",
+        "video_encoder.py",
     }
     for path in existing:
         # A top-level import starts at column 0; the Gate 1 modules
