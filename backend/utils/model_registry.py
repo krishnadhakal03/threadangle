@@ -61,6 +61,7 @@ class ModelRecord:
     import_name: str = ""
     download_command: str = ""
     gate: str = ""
+    adopted: bool = False
     installed: bool = False
     install_detail: str = ""
 
@@ -80,6 +81,7 @@ class ModelRecord:
             "import_name": self.import_name,
             "download_command": self.download_command,
             "gate": self.gate,
+            "adopted": self.adopted,
             "installed": self.installed,
             "install_detail": self.install_detail,
         }
@@ -232,6 +234,7 @@ class ModelRegistry:
                 import_name=str(raw.get("import_name") or ""),
                 download_command=str(raw.get("download_command") or ""),
                 gate=str(raw.get("gate") or ""),
+                adopted=bool(raw.get("adopted") or False),
             )
             installed, detail = _check_installed(record)
             record.installed = installed

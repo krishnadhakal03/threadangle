@@ -143,6 +143,78 @@ def test_present_directory_with_files_counts_as_installed(tmp_path):
     assert registry.is_installed("faster-whisper-small") is True
 
 
+def test_realesrgan_not_adopted_until_bar_passes():
+    """Gate 6: the Real-ESRGAN tier is registered but NOT adopted —
+    the phone side-by-side bar is laptop-only and its decision is
+    still PENDING, so nothing may wire it into the live path."""
+    registry = ModelRegistry()
+    record = registry.get_model("realesrgan-x4plus")
+    assert record is not None
+    assert record.gate == "Gate 6"
+    assert record.adopted is False
+    assert record.size_mb == 67
+    assert "RealESRGAN_x4plus.pth" in record.download_command
+
+
+def test_landed_tiers_are_adopted():
+    """Gates whose conditions already passed are adopted: SDXL
+    (Gate 5, LANDED) and faster-whisper (Gate 3)."""
+    registry = ModelRegistry()
+    assert registry.get_model("sdxl-base-1.0").adopted is True
+    assert registry.get_model("faster-whisper-small").adopted is True
+    assert registry.get_model("faster-whisper-base").adopted is True
+
+
+def test_conditional_tiers_stay_unadopted():
+    """Kokoro (Gate 7 blind comparison) and Wan (Gate 8) have not
+    run yet — adopted stays False."""
+    registry = ModelRegistry()
+    assert registry.get_model("kokoro-82m").adopted is False
+    assert registry.get_model("wan-2.1-t2v-1.3b").adopted is False
+
+
+def test_adopted_defaults_false_when_absent(tmp_path):
+    """A manifest record with no `adopted` line defaults to False —
+    adoption is opt-in, never assumed."""
+    manifest = tmp_path / "models.local.yaml"
+    manifest.write_text(
+        "models:\n"
+        "  - id: sdxl-base-1.0\n"
+        "    version: test\n"
+        "    size_mb: 7099\n"
+        "    vram_mb: 5632\n"
+        "    ram_mb: 0\n"
+        "    typical_time_s: 60\n"
+        "    local_path: '/nonexistent/sdxl.safetensors'\n"
+        "    install_check: file\n"
+        "    download_command: 'test-download'\n"
+        "    gate: Gate 5\n",
+        encoding="utf-8",
+    )
+    registry = ModelRegistry(manifest)
+    assert registry.get_model("sdxl-base-1.0").adopted is False
+    assert registry.get_model("sdxl-base-1.0").to_dict()["adopted"] is False
+
+
+def test_fallback_parser_reads_adopted(tmp_path, monkeypatch):
+    """Without PyYAML the fallback parser reads the shipped
+    manifest's `adopted` flags identically (Gate 6 stays False)."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_yaml(name, *args, **kwargs):
+        if name == "yaml":
+            raise ImportError("no yaml in this test")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", _no_yaml)
+        registry = ModelRegistry()
+    assert registry.get_model("realesrgan-x4plus").adopted is False
+    assert registry.get_model("sdxl-base-1.0").adopted is True
+
+
 def test_missing_manifest_raises_registry_error(tmp_path):
     with pytest.raises(RegistryError, match="not found"):
         ModelRegistry(tmp_path / "nope.yaml")

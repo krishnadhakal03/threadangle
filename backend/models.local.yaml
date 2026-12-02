@@ -12,6 +12,15 @@
 # most of it). Each line is individually approvable; M4/M5/M6 download
 # only if their gate's condition is met (Gate 6 bar / Gate 7 blind win /
 # Gate 8 design note).
+#
+# `adopted` (Gate 6): the tier is wired into the live path — true only
+# when the gate's condition has passed. `installed` is COMPUTED from
+# the file/import check, so it can never claim a model is present
+# when it is not; `adopted` is a HUMAN decision recorded here, and it
+# flips only when the gate's bar is met (Gate 6: the phone side-by-side
+# bar, decision PENDING — see backend/utils/local_upscale.py GATE6_BAR).
+# The foundation libraries (M7/M8) are adopted with Gate 1; the
+# conditional tiers (M4/M5/M6) stay false until their gates pass.
 models:
   - id: faster-whisper-small
     version: Systran/faster-whisper-small
@@ -27,6 +36,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download Systran/faster-whisper-small --local-dir C:\AI\models\whisper\small'
     gate: Gate 3
+    adopted: true
   - id: faster-whisper-base
     version: Systran/faster-whisper-base
     purpose: CPU fallback word timings (current default in caption_generator.py)
@@ -41,6 +51,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download Systran/faster-whisper-base --local-dir C:\AI\models\whisper\base'
     gate: Gate 3
+    adopted: true
   - id: sdxl-base-1.0
     version: stabilityai/stable-diffusion-xl-base-1.0
     purpose: Local images for scenes stock cannot cover
@@ -55,6 +66,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download stabilityai/stable-diffusion-xl-base-1.0 sd_xl_base_1.0.safetensors --local-dir C:\AI\models\sdxl'
     gate: Gate 5
+    adopted: true
   - id: realesrgan-x4plus
     version: xinntao/Real-ESRGAN v0.1.0 (HF mirror amd/realesrgan-x4plus)
     purpose: Tiled upscale of SDXL plates (1024x1024 -> 1080x1920)
@@ -69,6 +81,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download amd/realesrgan-x4plus RealESRGAN_x4plus.pth --local-dir C:\AI\models\realesrgan'
     gate: Gate 6
+    adopted: false  # Gate 6 bar PENDING (laptop-only phone test) — flips only on a >= 2/3 win
   - id: kokoro-82m
     version: hexgrad/Kokoro-82M
     purpose: Local TTS voice (alternative to Edge TTS)
@@ -83,6 +96,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download hexgrad/Kokoro-82M kokoro-v1_0.pth --local-dir C:\AI\models\kokoro'
     gate: Gate 7
+    adopted: false  # Gate 7 blind comparison not run yet
   - id: wan-2.1-t2v-1.3b
     version: Wan-AI/Wan2.1-T2V-1.3B-Diffusers
     purpose: Local video clips (480p, 5s) for scenes that need motion
@@ -97,6 +111,7 @@ models:
     import_name: ''
     download_command: 'huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --local-dir C:\AI\models\wan\Wan2.1-T2V-1.3B-Diffusers'
     gate: Gate 8
+    adopted: false  # Gate 8 experimental, not run yet
   - id: torch-cu128
     version: 2.9.1+cu128
     purpose: GPU runtime itself (torch + torchvision + torchaudio, CUDA 12.8)
@@ -111,6 +126,7 @@ models:
     import_name: torch
     download_command: 'pip install torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu128'
     gate: Gate 0
+    adopted: true  # foundation library (Gate 1); the Gate 0 smoke test itself is still UNVERIFIED on the laptop
   - id: diffusers-stack
     version: diffusers 0.43.0 / transformers 5.25.0 / accelerate 1.16.0
     purpose: Model libraries (SDXL + Wan pipelines, text encoders, offload)
@@ -125,3 +141,4 @@ models:
     import_name: diffusers
     download_command: 'pip install -r backend/requirements-gpu.txt'
     gate: Gate 1
+    adopted: true  # foundation libraries (Gate 1)
