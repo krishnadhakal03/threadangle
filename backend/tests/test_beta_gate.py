@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,11 @@ from fastapi.testclient import TestClient
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+# Gate 2: auth.py / utils/encryption.py fail fast at import when JWT_SECRET /
+# ENCRYPTION_KEY are unset, so tests that import app modules set dummies.
+os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault("ENCRYPTION_KEY", "oVh1jVPegT55NXD44C49ygRAInnGDy4N6jFDMUC68_o=")
 
 
 OWNER_EMAIL = "krishna.dhakal03@gmail.com"

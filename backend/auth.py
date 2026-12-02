@@ -9,7 +9,17 @@ from sqlalchemy import select
 import database
 import models
 
-JWT_SECRET = os.getenv("JWT_SECRET", "secret")
+JWT_SECRET = os.getenv("JWT_SECRET")
+if not JWT_SECRET:
+    # Fail fast: signing tokens with a hard-coded fallback secret would let
+    # anyone forge a session for any user. Set JWT_SECRET in backend/.env
+    # (see backend/.env.example). Existing sessions signed with a previous
+    # secret become invalid when the secret changes; that is expected and
+    # requires users to log in again — it must never silently fall back.
+    raise RuntimeError(
+        "JWT_SECRET environment variable is not set or is empty. "
+        "Set a long random JWT_SECRET in backend/.env (see backend/.env.example)."
+    )
 ALGORITHM = "HS256"
 BETA_WAITLIST_MESSAGE = (
     "Thank you for signing up. Threadangle is currently in private beta testing. "
@@ -41,6 +51,11 @@ def user_has_beta_full_access(user_or_email) -> bool:
 
 
 def verify_password(plain_password, hashed_password):
+    # Google-only accounts have password_hash=None; a missing hash (or a
+    # missing plaintext) is never a match — return False instead of raising
+    # AttributeError (which surfaced as a 500 on the login endpoint).
+    if plain_password is None or hashed_password is None:
+        return False
     return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
 
 def get_password_hash(password):

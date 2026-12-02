@@ -10,13 +10,19 @@ import base64
 # Get encryption key from environment
 ENCRYPTION_KEY = os.getenv('ENCRYPTION_KEY')
 
-# If not set, generate one (for development only - MUST set in production)
+# Fail fast if not set: silently generating a throwaway key meant every
+# restart invalidated all stored social tokens AND the generated key was
+# printed to the log. Set ENCRYPTION_KEY in backend/.env (see
+# backend/.env.example); generate one with utils.encryption.generate_key().
+# Rotating the key invalidates previously stored tokens, which then need
+# re-connecting — that is expected and must be a deliberate act, never a
+# silent side effect of a restart.
 if not ENCRYPTION_KEY:
-    ENCRYPTION_KEY = Fernet.generate_key().decode()
-    print(f"\n⚠️  ===== ENCRYPTION KEY NOT SET =====")
-    print(f"⚠️  Generated temporary key: {ENCRYPTION_KEY}")
-    print(f"⚠️  Add this to your .env file as ENCRYPTION_KEY")
-    print(f"⚠️  ====================================\n")
+    raise RuntimeError(
+        "ENCRYPTION_KEY environment variable is not set or is empty. "
+        "Set it in backend/.env (see backend/.env.example); generate a key "
+        "with utils.encryption.generate_key()."
+    )
 
 cipher_suite = Fernet(ENCRYPTION_KEY.encode() if isinstance(ENCRYPTION_KEY, str) else ENCRYPTION_KEY)
 
@@ -66,13 +72,11 @@ def generate_key():
     return Fernet.generate_key().decode()
 
 if __name__ == "__main__":
-    # Test encryption/decryption
+    # Test encryption/decryption (values are a hard-coded test fixture and
+    # are never printed — secrets must not be written to logs).
     print("\n🔐 Testing encryption utility...")
     test_token = "test_access_token_12345"
     encrypted = encrypt_token(test_token)
     decrypted = decrypt_token(encrypted)
-    
-    print(f"Original:  {test_token}")
-    print(f"Encrypted: {encrypted}")
-    print(f"Decrypted: {decrypted}")
+
     print(f"Match: {'✅' if test_token == decrypted else '❌'}\n")

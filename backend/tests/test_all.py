@@ -14,6 +14,9 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Set dummy env vars for tests
 os.environ["ANTHROPIC_API_KEY"] = "test-key"
 os.environ["JWT_SECRET"] = "test-secret"
+# Gate 2: utils/encryption.py fails fast at import when ENCRYPTION_KEY is
+# unset, so the dummy Fernet key below is set like the other test dummies.
+os.environ["ENCRYPTION_KEY"] = "oVh1jVPegT55NXD44C49ygRAInnGDy4N6jFDMUC68_o="
 os.environ["ENVIRONMENT"] = "testing"
 # Gate 1: the payments router loads only when STRIPE_SECRET_KEY is set, so the
 # payments tests below run against the live path with a dummy key.

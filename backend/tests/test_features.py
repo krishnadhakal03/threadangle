@@ -1,5 +1,10 @@
+import os
 import pytest
 from httpx import AsyncClient
+# Gate 2: auth.py / utils/encryption.py fail fast at import when JWT_SECRET /
+# ENCRYPTION_KEY are unset, so tests that import the app set dummy values.
+os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault("ENCRYPTION_KEY", "oVh1jVPegT55NXD44C49ygRAInnGDy4N6jFDMUC68_o=")
 from main import app
 from models import User, Contact
 from sqlalchemy import select

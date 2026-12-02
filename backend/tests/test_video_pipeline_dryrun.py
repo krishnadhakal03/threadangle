@@ -51,6 +51,10 @@ os.environ.setdefault("PIXABAY_API_KEY", "test_pixabay_key")
 os.environ.setdefault("RUNWAYML_API_KEY", "test_runway_key")
 os.environ.setdefault("RUNWAYML_AVAILABLE_CREDITS", "880")
 os.environ.setdefault("ELEVENLABS_API_KEY", "test_el_key")
+# Gate 2: auth.py / utils/encryption.py fail fast at import when JWT_SECRET /
+# ENCRYPTION_KEY are unset, so tests that import app modules set dummies.
+os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault("ENCRYPTION_KEY", "oVh1jVPegT55NXD44C49ygRAInnGDy4N6jFDMUC68_o=")
 
 # ---------------------------------------------------------------------------
 # Import pipeline internals
