@@ -36,16 +36,19 @@ How the numbers are measured (plan §6.4 — never estimated)
   (stage name -> timed seconds); :func:`classify_stage_times` buckets
   them (GPU: whisper/sdxl/wan/realesrgan/nvenc-encode on P2/P3;
   CPU: plan/validate/assemble/local-TTS/CPU-whisper/libx264-encode;
-  cloud: Edge/ElevenLabs TTS, Runway hero). The default render
-  function times three phases — ``plan`` (build + route + approve),
-  ``render`` (the whole worker call) and ``validate`` — and the
-  ``render`` phase is attributed to the pipeline's dominant compute
-  (P1 -> CPU, P2/P3 -> GPU), because the worker is a single timed
-  call: per-stage splits INSIDE the worker are a Phase 4
-  instrumentation item, not something this harness invents. Cloud
-  time inside the render phase (Edge TTS, the Runway hero poll) is
-  therefore included in the attributed bucket, and ``cloud_s`` is
-  0.0 unless the render function reports a cloud stage separately.
+  cloud: Edge/ElevenLabs TTS, Runway hero). Phase 4, Gate 2: the
+  worker now writes per-stage rows to ``render_stage_timings``
+  (migration 0008 — plan_load, worker_checks, slot_acquire, hero,
+  tts_<provider>, asset_prep, assemble, validation, finalize), and
+  this harness reads them (:func:`read_stage_times`) instead of
+  attributing the whole ``render`` phase to one pipeline's dominant
+  compute. The old phase-attributed path is kept as a fallback when
+  no stage rows exist (a render from before migration 0008), and
+  the fallback is LOGGED, never silent. Cloud time inside the
+  render phase (Edge TTS, the Runway hero poll) is therefore
+  measured per stage when rows exist; on the fallback path it is
+  included in the attributed bucket, and ``cloud_s`` is 0.0 unless
+  the render function reports a cloud stage separately.
   Nothing here is estimated after the fact.
 * Peak VRAM / RAM: :class:`sample_vram.Sampler` (nvidia-smi +
   psutil, every 2 s, max recorded).
@@ -94,6 +97,7 @@ if str(_BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(_BENCH_DIR))
 
 from sample_vram import NoNvidiaSmiError, Sampler  # noqa: E402
+from utils.render_stages import read_stage_times  # noqa: E402
 
 # ── Pipelines (plan §6.3) ───────────────────────────────────────────────────
 
@@ -209,6 +213,20 @@ _FIXED_STAGE_BUCKETS: dict[str, str] = {
     "realesrgan": "gpu",
     "encode_nvenc": "gpu",
     "encode_libx264": "cpu",
+    # Phase 4, Gate 2 — per-stage rows from render_stage_timings
+    # (migration 0008). The worker stages are all CPU-side
+    # orchestration except hero (cloud) and the TTS provider stages
+    # above; a free/local TTS is CPU, a Google TTS call is cloud.
+    "plan_load": "cpu",
+    "worker_checks": "cpu",
+    "slot_acquire": "cpu",
+    "asset_prep": "cpu",
+    "validation": "cpu",
+    "finalize": "cpu",
+    "tts_gtts": "cloud",
+    "tts_pyttsx3": "cpu",
+    "tts_free": "cpu",
+    "tts_silent": "cpu",
 }
 
 
@@ -221,8 +239,14 @@ def classify_stage_times(
     NVENC on P2/P3, CPU Whisper / libx264 on P1. The bare ``render``
     phase (the default render function's single timed worker call)
     is attributed to the pipeline's dominant compute (P1 -> CPU,
-    P2/P3 -> GPU) — see the module docstring. An unknown stage is
-    counted as CPU and named on stdout (never silently dropped).
+    P2/P3 -> GPU) — see the module docstring. Phase 4, Gate 2:
+    when the render wrote ``render_stage_timings`` rows, the caller
+    (``run_benchmark_row``) replaces the ``render`` phase with those
+    per-stage rows before calling this function, so the attribution
+    here is per operation, not per phase; this function's ``render``
+    rule is then only the fallback for renders from before
+    migration 0008. An unknown stage is counted as CPU and named on
+    stdout (never silently dropped).
     """
     gpu = cpu = cloud = 0.0
     for stage, seconds in (stage_times or {}).items():
@@ -877,9 +901,44 @@ def run_benchmark_row(
                 f"error: {result.get('error') or 'unknown'})"
             )
 
-        stage_times = result.get("stage_times") or {}
+        job_ids = [
+            result.get("job_id"),
+            result.get("plan_id"),
+            str(result["generation_id"])
+            if result.get("generation_id") is not None
+            else None,
+        ]
+
+        # Phase 4, Gate 2 — per-stage attribution when the render
+        # wrote render_stage_timings rows (migration 0008). The
+        # worker stages replace the single "render" phase; the
+        # "plan" and "validate" phases timed by the render function
+        # stay (they are outside the worker call). When no rows
+        # exist (a render from before migration 0008), fall back to
+        # the old phase-attributed path — and LOG it, never silently.
+        result_stage_times = result.get("stage_times") or {}
+        stage_rows = read_stage_times(conn, job_ids)
+        if stage_rows is not None:
+            stage_times = {
+                "plan": result_stage_times.get("plan", 0.0),
+                "validate": result_stage_times.get("validate", 0.0),
+                **stage_rows,
+            }
+            render_s = round(sum(stage_rows.values()), 3)
+            print(
+                "[run_bench] per-stage timings from render_stage_timings "
+                f"({len(stage_rows)} stages, render={render_s}s) — "
+                "not phase-attributed"
+            )
+        else:
+            print(
+                "[run_bench] WARNING: no render_stage_timings rows for "
+                f"job {job_ids} — falling back to phase-attributed "
+                "render time (pre-Phase-4-Gate-2 render)"
+            )
+            stage_times = result_stage_times
+            render_s = round(float(stage_times.get("render", wall_s)), 3)
         gpu_s, cpu_s, cloud_s = classify_stage_times(stage_times, pipeline)
-        render_s = round(float(stage_times.get("render", wall_s)), 3)
 
         output_path = result.get("output_path")
         output_mb = None
@@ -891,13 +950,6 @@ def run_benchmark_row(
             except OSError:
                 output_mb = None
 
-        job_ids = [
-            result.get("job_id"),
-            result.get("plan_id"),
-            str(result["generation_id"])
-            if result.get("generation_id") is not None
-            else None,
-        ]
         failures, retries = count_job_events(conn, job_ids)
         cost = read_cost_actual(conn, result.get("generation_id"))
 

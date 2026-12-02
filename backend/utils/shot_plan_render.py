@@ -82,6 +82,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import requests
@@ -113,6 +114,12 @@ from utils.render_guard import (
     acquire_render_slot,
     release_render_slot,
     run_with_render_timeout,
+)
+from utils.render_stages import (
+    db_path_from_session_url,
+    record_stage_timing,
+    resolve_db_path,
+    tts_stage_name,
 )
 from utils.runwayml_client import RunwayMLClient
 from utils.video_encoder import validate_output
@@ -470,8 +477,38 @@ async def run_shot_plan_render(
 
 
 async def _render(plan_id: str, user_id: int, factory) -> dict:
+    # ── Per-stage instrumentation (Phase 4, Gate 2) ───────────────
+    # Every stage below records one row in render_stage_timings
+    # (migration 0008) via utils.render_stages.record_stage_timing().
+    # The DB path is resolved once from the worker's own session
+    # (the factory may point at a scratch DB in tests, so the env
+    # DATABASE_URL is only a fallback). Recording never raises and
+    # never changes the render outcome — a stage that cannot be
+    # recorded is a missing measurement, not a failed video.
+    # job_id follows the job_events convention: the BatchJob uuid
+    # when there is one, else the Generation id (Appendix C).
+    stage_db_path = resolve_db_path()
+    stage_job_id: str | int | None = None
+
+    def _record(stage: str, started_at: float, detail: str | None = None) -> None:
+        record_stage_timing(
+            stage_db_path,
+            job_id=stage_job_id,
+            stage=stage,
+            started_at=started_at,
+            detail=detail,
+        )
+
     # ── Load the plan + scenes + render Generation (own session) ──
+    _t_plan_load = time.perf_counter()
     async with factory() as db:
+        try:
+            stage_db_path = (
+                db_path_from_session_url(str(db.sync_session.bind.url))
+                or stage_db_path
+            )
+        except Exception:
+            pass
         plan = (
             await db.execute(
                 select(ShotPlan).where(
@@ -506,7 +543,11 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         generation_id = generation.id if generation is not None else None
         batch_id = generation.batch_id if generation is not None else None
 
+    stage_job_id = batch_id if batch_id else generation_id
+    _record("plan_load", _t_plan_load)
+
     # ── Worker-level checks, ALL before the slot is acquired ──────
+    _t_worker_checks = time.perf_counter()
     # 1. The plan must have been approved. The endpoint moves an
     # approved plan to "rendering" before queueing this worker, so
     # both states mean "approved and queued"; anything else (draft /
@@ -578,13 +619,17 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await _fail(factory, plan_id, user_id, error)
             return {"status": "failed", "error": error}
 
+    _record("worker_checks", _t_worker_checks)
+
     # ── Acquire the render slot BEFORE any TTS ─────────────────────
+    _t_slot_acquire = time.perf_counter()
     try:
         token = await acquire_render_slot()
     except HTTPException as exc:
         error = f"Render slot unavailable: {exc.detail}"
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
+    _record("slot_acquire", _t_slot_acquire)
 
     try:
         async with factory() as db:
@@ -621,6 +666,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         # silent downgrade to stock, no silent substitution.
         hero_clips: dict[int, str] = {}
         hero_credits: dict[int, float] = {}
+        _t_hero = time.perf_counter()
         for hero in hero_scenes:
             async with factory() as db:
                 await _check_not_cancelled(db, batch_id)
@@ -648,8 +694,21 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             # the render here, before any TTS.
             async with factory() as db:
                 await _check_not_cancelled(db, batch_id)
+            _record(
+                "hero",
+                _t_hero,
+                detail=(
+                    f"{len(hero_scenes)} hero scene(s), "
+                    f"{round(sum(hero_credits.values()), 2)} credits"
+                ),
+            )
+        else:
+            # No hero scenes: the stage still records (~0 ms) so a
+            # full render always carries every named stage.
+            _record("hero", _t_hero, detail="no hero scenes")
 
         # ── TTS (production chain) ────────────────────────────────
+        _t_tts = time.perf_counter()
         script_text = strip_script_labels(
             " ".join(
                 (s.narration_text or "").strip()
@@ -668,6 +727,11 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 f"(provider={tts_provider})"
             )
         measured_s = _ffprobe_duration(audio_path)
+        _record(
+            tts_stage_name(tts_provider),
+            _t_tts,
+            detail=f"provider={tts_provider}",
+        )
         print(
             f"[SHOTPLAN_RENDER] {plan_id} TTS provider={tts_provider} "
             f"audio={audio_path} measured_s={measured_s:.2f}"
@@ -678,6 +742,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await _check_not_cancelled(db, batch_id)
 
         # ── Build ScenePlan rows + resolve clips ──────────────────
+        _t_asset_prep = time.perf_counter()
         scene_plans: list[ScenePlan] = []
         for s in scenes:
             scene_plans.append(
@@ -791,18 +856,37 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await run_with_render_timeout(
                 fetch_scene_clips(to_fetch, run_id=run_id, mode="stock")
             )
+        _source_counts: dict[str, int] = {}
+        for s in scenes:
+            _source_counts[(s.asset_source or "").strip() or "unknown"] = (
+                _source_counts.get((s.asset_source or "").strip() or "unknown", 0)
+                + 1
+            )
+        _record(
+            "asset_prep",
+            _t_asset_prep,
+            detail=json.dumps(
+                {"scenes": len(scenes), "by_source": _source_counts},
+                sort_keys=True,
+            ),
+        )
 
         # ── Cancel check 3: before assembly ─────────────────────
         async with factory() as db:
             await _check_not_cancelled(db, batch_id)
 
         # ── Assemble (existing helper, ffmpeg fast path) ──────────
+        # The "assemble" stage row is recorded inside assemble_video
+        # (video_pipeline.py) via job_id/stage_db_path — not here —
+        # so one assembly writes exactly one row.
         render = await run_with_render_timeout(
             asyncio.to_thread(
                 assemble_video,
                 scene_plans,
                 run_id=run_id,
                 audio_path=audio_path,
+                job_id=stage_job_id,
+                stage_db_path=stage_db_path,
             )
         )
         video_path = str(render.get("video_path", "") or "")
@@ -815,6 +899,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         )
 
         # ── Success: Generation + plan + costs ────────────────────
+        _t_finalize = time.perf_counter()
         async with factory() as db:
             plan = (
                 await db.execute(
@@ -835,6 +920,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             # ShotPlan.error_message) — never a silently broken MP4
             # marked done.
             planned_s = plan.planned_duration_s or measured_s
+            _t_validation = time.perf_counter()
             validation = await asyncio.to_thread(
                 validate_output, video_path, planned_s
             )
@@ -843,6 +929,14 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     "Assembled video failed validation: "
                     f"{validation['reason']}"
                 )
+            _record(
+                "validation",
+                _t_validation,
+                detail=(
+                    f"duration_s={validation['details'].get('duration_s', 0):.2f}, "
+                    "1080x1920, audio present"
+                ),
+            )
             print(
                 f"[SHOTPLAN_RENDER] {plan_id} output validated "
                 f"({validation['details'].get('duration_s', 0):.2f}s, "
@@ -908,6 +1002,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await db.commit()
             if batch_id:
                 await refresh_batch_progress(db, batch_id)
+            _record("finalize", _t_finalize)
         return {
             "status": "done",
             "video_file": video_path,

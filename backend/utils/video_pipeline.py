@@ -3509,7 +3509,44 @@ def _ffprobe_duration(path: str) -> float:
         return 0.0
 
 
-def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None) -> Dict[str, str]:
+def _timed_assemble(fn):
+    """Record one 'assemble' stage row when the caller passes job_id.
+
+    Phase 4, Gate 2: the shot-plan worker passes ``job_id`` +
+    ``stage_db_path`` so the assembly time lands in
+    ``render_stage_timings`` as the ``assemble`` stage. Callers that
+    do not pass ``job_id`` (the batch worker, one-off scripts)
+    record nothing — no behaviour change. Recording never raises
+    (see ``utils.render_stages``). When the ffmpeg path fails and
+    the dispatcher falls back to moviepy, each attempt writes its
+    own row — the bench harness sums durations per stage, so the
+    total assembly time is still the sum of the attempts.
+    """
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        job_id = kwargs.get("job_id")
+        if job_id is None:
+            return fn(*args, **kwargs)
+        from utils.render_stages import record_stage_timing
+
+        started = _time_mod.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            record_stage_timing(
+                kwargs.get("stage_db_path"),
+                job_id=job_id,
+                stage="assemble",
+                started_at=started,
+            )
+
+    return wrapper
+
+
+@_timed_assemble
+def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
     """
     ffmpeg-native assembly — no moviepy.
 
@@ -3609,20 +3646,25 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
     }
 
 
-def assemble_video(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None) -> Dict[str, str]:
+def assemble_video(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
     """
     Dispatcher: ffmpeg-native fast path by default (5-20x faster, far less RAM).
     Falls back to the moviepy path on failure, or when VIDEO_ASSEMBLER=moviepy.
+    Phase 4, Gate 2: ``job_id`` / ``stage_db_path`` are passed through to
+    the assembler that does the work, which records the 'assemble' stage
+    row (see ``_timed_assemble``) — the dispatcher itself records nothing,
+    so one assembly writes exactly one row per attempt.
     """
     if os.getenv("VIDEO_ASSEMBLER", "ffmpeg").lower() == "ffmpeg":
         try:
-            return assemble_video_ffmpeg(scenes, run_id, fps=fps, audio_path=audio_path)
+            return assemble_video_ffmpeg(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path)
         except Exception as e:
             print(f"[VIDEO] ffmpeg fast-path failed ({e}); falling back to moviepy")
-    return _assemble_video_moviepy(scenes, run_id, fps=fps, audio_path=audio_path)
+    return _assemble_video_moviepy(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path)
 
 
-def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None) -> Dict[str, str]:
+@_timed_assemble
+def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
     ass_path = TEMP_DIR / f"{run_id}.ass"
     final_path = ASSETS_DIR / f"{run_id}.mp4"
 
