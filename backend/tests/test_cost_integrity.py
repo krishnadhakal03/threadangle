@@ -983,10 +983,11 @@ def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
         "0005_phase2_followups.sql",
+        "0006_benchmark_runs.sql",
     ]
-    assert _user_version(db_path) == 5
+    assert _user_version(db_path) == 6
     assert run_migrations(db_path)["applied"] == []
-    assert _user_version(db_path) == 5
+    assert _user_version(db_path) == 6
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker as sync_sessionmaker

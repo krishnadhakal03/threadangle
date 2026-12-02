@@ -4,8 +4,11 @@
 render's reason lives on the plan object itself.
 
   * 0001–0004 apply to a fresh scratch DB (user_version 4), then
-    0005 applies cleanly (user_version 5, column present);
-  * re-running the runner is a no-op (nothing applied, version stays 5);
+    0005 applies cleanly (user_version 5, column present) — the
+    full-dir run also applies 0006 (user_version 6), which rides
+    along here; the 0005-specific assertion is the column, not the
+    version;
+  * re-running the runner is a no-op (nothing applied, version stays 6);
   * on a DB built by ``create_all`` from the updated models.py the
     column already exists, so 0005's ADD COLUMN is skipped and the
     version still advances (the runner's skip-if-exists rule).
@@ -62,8 +65,8 @@ def test_0005_applies_cleanly_after_0001_to_0004(tmp_path):
     assert "error_message" not in _columns(db_path, "shot_plans")
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["applied"] == ["0005_phase2_followups.sql"]
-    assert report["current_version"] == 5
+    assert report["applied"] == ["0005_phase2_followups.sql", "0006_benchmark_runs.sql"]
+    assert report["current_version"] == 6
     assert "error_message" in _columns(db_path, "shot_plans")
 
 
@@ -71,11 +74,11 @@ def test_0005_rerun_is_a_noop(tmp_path):
     """A fully migrated DB re-runs with nothing applied, version unchanged."""
     db_path = tmp_path / "gate1_0005_noop.db"
     first = run_migrations(db_path, MIGRATIONS_DIR)
-    assert first["current_version"] == 5
+    assert first["current_version"] == 6
     second = run_migrations(db_path, MIGRATIONS_DIR)
     assert second["applied"] == []
-    assert second["previous_version"] == 5
-    assert second["current_version"] == 5
+    assert second["previous_version"] == 6
+    assert second["current_version"] == 6
     assert "error_message" in _columns(db_path, "shot_plans")
 
 
@@ -94,7 +97,7 @@ def test_0005_skips_add_column_when_create_all_already_has_it(tmp_path):
     assert "error_message" in _columns(db_path, "shot_plans")
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 5
-    assert get_user_version(sqlite3.connect(str(db_path))) == 5
+    assert report["current_version"] == 6
+    assert get_user_version(sqlite3.connect(str(db_path))) == 6
     # Re-run stays a no-op.
     assert run_migrations(db_path, MIGRATIONS_DIR)["applied"] == []
