@@ -346,3 +346,91 @@ class HookSet(Base):
         Index("ix_hook_sets_user_id", "user_id"),
         Index("ix_hook_sets_generation_id", "generation_id"),
     )
+
+
+class ShotPlan(Base):
+    """One editable Shot Plan (Phase 2, Gate 4).
+
+    Created by POST /api/creative/plan (the Gate 3 chain) as a draft,
+    then edited scene-by-scene through the Shot Plan API / UI and
+    approved before any render. ``generation_id`` is NULL until a
+    render exists — the render creates its own Generation row (Gate 4)
+    and points this column at it. ``hook_id`` is the HookSet the plan
+    was built from (NULL when the chain ran with an explicit
+    ``hook_text`` and no stored set). ``story_json`` / ``evidence_json``
+    are the Gate 3 director outputs, stored so the UI can show each
+    layer. ``measured_duration_s`` is NULL until a real TTS pass has
+    measured the narration (Gate 6); until then only the planner's
+    ``planned_duration_s`` exists.
+
+    Decision (plan §Gate 4): TABLES, not JSON columns on Generation.
+    ``Generation.video_plan_json`` / ``video_scenes_json`` stay as
+    legacy snapshots; the approved plan is mirrored into them on
+    render for backward compatibility.
+    """
+    __tablename__ = "shot_plans"
+
+    id = Column(String, primary_key=True, index=True)   # uuid
+    generation_id = Column(Integer, ForeignKey("generations.id"), nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    topic = Column(String, nullable=False)
+    format = Column(String, nullable=False)  # config name, e.g. bodytruth-test
+    status = Column(String, default="draft")  # draft|approved|rendering|done|failed
+    hook_id = Column(String, ForeignKey("hook_sets.id"), nullable=True)
+    story_json = Column(Text, nullable=True)     # JSON: Gate 3 story object
+    evidence_json = Column(Text, nullable=True)  # JSON: Gate 3 evidence list
+    planned_duration_s = Column(Float, nullable=True)
+    measured_duration_s = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_shot_plans_user_id", "user_id"),
+        Index("ix_shot_plans_generation_id", "generation_id"),
+        Index("ix_shot_plans_hook_id", "hook_id"),
+    )
+
+
+class ShotScene(Base):
+    """One scene of a Shot Plan (Phase 2, Gate 4).
+
+    ``asset_source`` is the Phase 2 enum only (``stock`` |
+    ``motion-plate`` | ``runway``) — local tiers are Phase 3 and are
+    NOT in the enum. ``asset_status`` starts at ``unmatched``: no
+    asset has been resolved for the scene yet (the Asset Router,
+    Gate 5, resolves it; until then the plan cannot be approved).
+    ``fallback_reason`` records WHY a fallback was proposed; it is
+    kept even after the scene is edited to a matched asset, as the
+    scene's history. ``approved`` is the per-scene approval flag
+    (set by the plan-level approve); ``user_edited`` is set by any
+    PUT on the scene and never cleared by the server.
+    """
+    __tablename__ = "shot_scenes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    shot_plan_id = Column(String, ForeignKey("shot_plans.id"), nullable=False)
+    idx = Column(Integer, nullable=False)
+    start_s = Column(Float, nullable=False)
+    end_s = Column(Float, nullable=False)
+    part = Column(String, nullable=False)  # hook|body|cta
+    narration_text = Column(Text, nullable=False, default="")
+    on_screen_text = Column(Text, nullable=True)
+    visual_description = Column(Text, nullable=True)
+    keywords = Column(Text, nullable=True)  # JSON list of strings
+    energy = Column(String, nullable=True)
+    asset_source = Column(String, nullable=True)  # stock|motion-plate|runway
+    asset_ref = Column(Text, nullable=True)  # URL/path, NULL until matched
+    asset_status = Column(
+        String, nullable=False, default="unmatched"
+    )  # matched|unmatched|fallback-proposed|fallback-approved|failed
+    fallback_reason = Column(Text, nullable=True)
+    visual_score = Column(Integer, nullable=True)
+    credits_cost = Column(Float, nullable=True, default=0.0)
+    approved = Column(Boolean, default=False)
+    user_edited = Column(Boolean, default=False)
+
+    __table_args__ = (
+        Index("ix_shot_scenes_shot_plan_id", "shot_plan_id"),
+    )

@@ -269,9 +269,10 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     # so the dump MUST change — by exactly the 0002 + 0003 + 0004
     # additions and nothing else: the CREATE TABLE lines for generations
     # and batch_jobs are replaced by versions carrying the new columns,
-    # the three new CREATE TABLE lines (cost_ledger, job_events,
-    # hook_sets) appear, plus the nine new CREATE [UNIQUE] INDEX lines
-    # (1 from 0002, 5 from 0003, 3 from 0004). No row and no other
+    # the five new CREATE TABLE lines (cost_ledger, job_events,
+    # hook_sets, shot_plans, shot_scenes) appear, plus the fifteen new
+    # CREATE [UNIQUE] INDEX lines (1 from 0002, 5 from 0003, 3 from
+    # 0004 Gate 1, 6 from 0004 Gate 4). No row and no other
     # table/index may differ (user_version is not part of the dump).
     after_lines = _dump_lines(db_path)
     removed = [line for line in before_lines if line not in after_lines]
@@ -282,7 +283,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         or line.startswith("CREATE TABLE batch_jobs")
         for line in removed
     )
-    assert len(added) == 14, added
+    assert len(added) == 22, added
     assert any(
         line.startswith("CREATE TABLE generations")
         and "progress_json" in line
@@ -311,6 +312,39 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         and "hooks_json" in line
         and "picked_hook_idx" in line
         and "generation_id" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE TABLE shot_plans")
+        and "story_json" in line
+        and "evidence_json" in line
+        and "hook_id" in line
+        and "planned_duration_s" in line
+        and "measured_duration_s" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE TABLE shot_scenes")
+        and "shot_plan_id" in line
+        and "narration_text" in line
+        and "asset_status" in line
+        and "fallback_reason" in line
+        and "user_edited" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_shot_plans_user_id" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_shot_plans_generation_id" in line
+        for line in added
+    )
+    assert any(
+        line.startswith("CREATE INDEX")
+        and "ix_shot_scenes_shot_plan_id" in line
         for line in added
     )
     assert any(
@@ -368,8 +402,9 @@ def test_0001_builds_fresh_db_matching_models(tmp_path):
         assert sorted(actual[table]) == sorted(cols), table
     # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
     # from 0002 + the 5 cost_ledger / job_events indexes from 0003 +
-    # the 3 hook_sets indexes from 0004.
-    assert len(_db_indexes(db_path)) == 27
+    # the 3 hook_sets indexes from 0004 Gate 1 + the 6 shot_plans /
+    # shot_scenes indexes from 0004 Gate 4.
+    assert len(_db_indexes(db_path)) == 33
 
 
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
@@ -675,6 +710,75 @@ def test_0004_hook_sets_round_trip(tmp_path):
                 "SELECT hooks_json FROM hook_sets WHERE id='hookset-live'"
             ).fetchone()[0]
         )[0]["scores"]["total"] == 10
+    finally:
+        conn.close()
+
+
+def test_0004_shot_plan_round_trip(tmp_path):
+    """Gate 4: 0004 creates shot_plans + shot_scenes; the ORM writes
+    a draft plan with scenes (defaults: status draft, asset_status
+    unmatched, approved/user_edited False) and reads them back."""
+    db_path = tmp_path / "shotplans.db"
+    report = run_migrations(db_path)
+    assert report["current_version"] == 4
+    assert "0004_phase2_creative.sql" in report["applied"]
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import models
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    Session = sessionmaker(bind=engine)
+    with Session() as session:
+        user = models.User(email="gate4@example.com", password_hash="x")
+        session.add(user)
+        session.flush()
+        plan = models.ShotPlan(
+            id="plan-1",
+            user_id=user.id,
+            topic="chair-stand test",
+            format="bodytruth-test",
+            story_json='{"core_claim": "x"}',
+            evidence_json="[]",
+            planned_duration_s=27.0,
+        )
+        session.add(plan)
+        session.flush()
+        session.add(
+            models.ShotScene(
+                shot_plan_id=plan.id,
+                idx=0,
+                start_s=0.0,
+                end_s=3.0,
+                part="hook",
+                narration_text="Can you pass the chair-stand test?",
+                on_screen_text="CAN YOU PASS?",
+                visual_description="Hero close-up mid-test",
+                keywords='["chair", "stand", "test"]',
+                energy="urgency",
+                visual_score=10,
+                credits_cost=0.0,
+            )
+        )
+        session.commit()
+    engine.dispose()
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT status, generation_id, hook_id, measured_duration_s "
+            "FROM shot_plans WHERE id='plan-1'"
+        ).fetchone()
+        assert row == ("draft", None, None, None)
+        scene = conn.execute(
+            "SELECT idx, part, asset_status, approved, user_edited, "
+            "asset_source, asset_ref, fallback_reason FROM shot_scenes "
+            "WHERE shot_plan_id='plan-1'"
+        ).fetchone()
+        assert scene == (
+            0, "hook", "unmatched", 0, 0, None, None, None,
+        )
     finally:
         conn.close()
 
