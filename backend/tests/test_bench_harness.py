@@ -67,10 +67,10 @@ MIGRATIONS_DIR = BACKEND_DIR / "migrations"
 
 @pytest.fixture
 def bench_db(tmp_path):
-    """Scratch DB with all migrations applied (user_version 6)."""
+    """Scratch DB with all migrations applied (user_version 7)."""
     db_path = tmp_path / "bench.db"
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 6
+    assert report["current_version"] == 7
     return db_path
 
 

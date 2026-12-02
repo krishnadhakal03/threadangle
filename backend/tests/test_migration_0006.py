@@ -76,7 +76,12 @@ def _columns(db_path: Path, table: str) -> list[str]:
 
 
 def test_0006_applies_cleanly_after_0001_to_0005(tmp_path):
-    """Fresh DB: 0001–0005 (v5) then 0006 (v6) creates benchmark_runs."""
+    """Fresh DB: 0001–0005 (v5) then 0006 (v6) creates benchmark_runs.
+
+    The 0006 step is run against a staged dir holding 0001–0006
+    only, so the assertion stays about 0006 even though the full
+    dir now also carries 0007 (Phase 4, Gate 0) after it.
+    """
     db_path = tmp_path / "gate9_0006.db"
     staged = tmp_path / "migrations_1_5"
     staged.mkdir()
@@ -93,18 +98,50 @@ def test_0006_applies_cleanly_after_0001_to_0005(tmp_path):
     assert report["current_version"] == 5
     assert _columns(db_path, "benchmark_runs") == []
 
-    report = run_migrations(db_path, MIGRATIONS_DIR)
+    staged_1_6 = tmp_path / "migrations_1_6"
+    staged_1_6.mkdir()
+    for name in (
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
+        "0006_benchmark_runs.sql",
+    ):
+        shutil.copy(MIGRATIONS_DIR / name, staged_1_6 / name)
+
+    report = run_migrations(db_path, staged_1_6)
     assert report["applied"] == ["0006_benchmark_runs.sql"]
     assert report["current_version"] == 6
     assert _columns(db_path, "benchmark_runs") == EXPECTED_COLUMNS
 
+    # The full dir then applies only 0007 after it (Phase 4, Gate 0).
+    report = run_migrations(db_path, MIGRATIONS_DIR)
+    assert report["applied"] == ["0007_phase4_quality.sql"]
+    assert report["current_version"] == 7
+
 
 def test_0006_rerun_is_a_noop(tmp_path):
-    """A fully migrated DB re-runs with nothing applied, version unchanged."""
+    """A fully migrated DB re-runs with nothing applied, version unchanged.
+
+    Run against a staged dir holding 0001–0006 only, so the no-op
+    assertion stays about 0006 (the full dir now also carries 0007).
+    """
     db_path = tmp_path / "gate9_0006_noop.db"
-    first = run_migrations(db_path, MIGRATIONS_DIR)
+    staged = tmp_path / "migrations_1_6"
+    staged.mkdir()
+    for name in (
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
+        "0006_benchmark_runs.sql",
+    ):
+        shutil.copy(MIGRATIONS_DIR / name, staged / name)
+    first = run_migrations(db_path, staged)
     assert first["current_version"] == 6
-    second = run_migrations(db_path, MIGRATIONS_DIR)
+    second = run_migrations(db_path, staged)
     assert second["applied"] == []
     assert second["previous_version"] == 6
     assert second["current_version"] == 6
@@ -113,7 +150,8 @@ def test_0006_rerun_is_a_noop(tmp_path):
 
 def test_0006_skips_create_table_when_create_all_already_has_it(tmp_path):
     """A DB built by create_all (new models.py) already has the table:
-    0006 still stamps user_version 6 without erroring on the CREATE."""
+    0006 still stamps user_version 6 without erroring on the CREATE
+    (the full dir then applies 0007 after it, landing at 7)."""
     from sqlalchemy import create_engine
 
     import models  # noqa: F401 — registers all tables on Base  # noqa: E402
@@ -126,8 +164,20 @@ def test_0006_skips_create_table_when_create_all_already_has_it(tmp_path):
     assert _columns(db_path, "benchmark_runs") == EXPECTED_COLUMNS
 
     report = run_migrations(db_path, MIGRATIONS_DIR)
-    assert report["current_version"] == 6
-    assert get_user_version(sqlite3.connect(str(db_path))) == 6
+    # create_all leaves user_version at 0, so every migration file
+    # stamps (its CREATE TABLE / ADD COLUMN steps are skipped where
+    # the schema already has them); only 0007 adds anything new.
+    assert report["applied"] == [
+        "0001_baseline.sql",
+        "0002_job_persistence.sql",
+        "0003_cost_ledger.sql",
+        "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
+        "0006_benchmark_runs.sql",
+        "0007_phase4_quality.sql",
+    ]
+    assert report["current_version"] == 7
+    assert get_user_version(sqlite3.connect(str(db_path))) == 7
     # Re-run stays a no-op.
     assert run_migrations(db_path, MIGRATIONS_DIR)["applied"] == []
 

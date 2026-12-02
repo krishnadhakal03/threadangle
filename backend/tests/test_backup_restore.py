@@ -265,14 +265,19 @@ def test_restored_copy_boots_and_serves_health(tmp_path):
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout
-    # The boot migrates the restored copy (user_version 0 -> 6: 0001 +
-    # 0002 + 0003 + 0004 + 0005 + 0006). Every seeded row survives the boot — except the one
+    # The boot migrates the restored copy (user_version 0 -> 7: 0001 +
+    # 0002 + 0003 + 0004 + 0005 + 0006 + 0007). Every seeded row survives the boot — except the one
     # non-terminal batch row, which startup recovery (Gate 4) honestly
     # marks failed: the backup was taken mid-batch, so that batch can
     # never complete and must not stay "processing" forever.
-    assert _user_version(restored) == 6
+    assert _user_version(restored) == 7
     rows_after = _table_rows(restored)
-    assert rows_after.keys() == rows_before.keys()
+    # The boot adds exactly one table (0007 part 1, migration-only,
+    # no ORM model) and it is empty; every pre-boot table is intact.
+    extra_tables = set(rows_after) - set(rows_before)
+    assert len(extra_tables) == 1, extra_tables
+    assert rows_after[extra_tables.pop()] == []
+    assert set(rows_after) >= set(rows_before)
     for table, rows in rows_before.items():
         if table != "batch_jobs":
             assert rows_after[table] == rows, table
