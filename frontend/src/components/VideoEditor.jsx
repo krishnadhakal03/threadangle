@@ -1,6 +1,7 @@
 ﻿import React, { useState, useRef } from 'react';
 import { SketchPicker } from 'react-color';
 import { api } from '../utils/api';
+import ShotPlanScenes from './ShotPlanScenes';
 
 const BASE = import.meta.env.VITE_API_URL || '';
 
@@ -9,6 +10,10 @@ const TABS = [
   { key: 'seo', icon: '🔍', label: 'SEO' },
   { key: 'platform', icon: '📱', label: 'Platforms' },
   { key: 'captions', icon: '🎬', label: 'Captions' },
+  // Phase 2 Gate 4 — editable Shot Plan scenes. The tab shows only
+  // when the video was built from a Shot Plan (shot_plan_id on the
+  // video, or passed in directly); the other tabs are untouched.
+  { key: 'scenes', icon: '🎞', label: 'Scenes' },
 ];
 
 const PLATFORMS = [
@@ -35,9 +40,11 @@ function resolveThumbnail(url) {
   return `${BASE}${url.startsWith('/') ? '' : '/api/generate'}${url}`;
 }
 
-export default function VideoEditor({ video, onSave }) {
+export default function VideoEditor({ video, onSave, shotPlanId: shotPlanIdProp }) {
   const [activeTab, setActiveTab] = useState('thumbnail');
   const [platformTab, setPlatformTab] = useState('youtube_shorts');
+  // Phase 2 Gate 4 — the Shot Plan this video was built from, if any.
+  const shotPlanId = shotPlanIdProp || video?.shot_plan_id || null;
 
   const [thumbnail, setThumbnail] = useState(video?.thumbnail_url || '');
   const [previousThumbnail, setPreviousThumbnail] = useState('');
@@ -513,6 +520,25 @@ export default function VideoEditor({ video, onSave }) {
                     <div className="flex justify-between text-[10px] text-[#484F58] mt-1"><span>None</span><span>Heavy</span></div>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* SCENES — Phase 2 Gate 4: the editable Shot Plan. */}
+            {activeTab === 'scenes' && (
+              <div className="space-y-5 max-w-xl">
+                <div>
+                  <h2 className="text-white font-bold text-base">Scenes</h2>
+                  <p className="text-[#8B949E] text-xs mt-1">Edit each scene&apos;s narration and visual, swap its asset, and approve fallbacks — the plan cannot render until every scene is resolved.</p>
+                </div>
+                {shotPlanId ? (
+                  <ShotPlanScenes shotPlanId={shotPlanId} />
+                ) : (
+                  <div className="rounded-xl border border-[#21262D] bg-[#161B22] py-10 text-center">
+                    <div className="text-2xl mb-2">🎞</div>
+                    <p className="text-sm text-[#8B949E]">No Shot Plan for this video</p>
+                    <p className="text-xs text-[#484F58] mt-1">Shot Plans are created by the creative flow (Dashboard → Step 3). Videos from the older plan/preview flow have no scene list.</p>
+                  </div>
+                )}
               </div>
             )}
 

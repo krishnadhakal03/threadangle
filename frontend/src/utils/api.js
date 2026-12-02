@@ -163,6 +163,47 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
     }),
+    // Phase 2 Gate 2 — script planner + TTS calibration.
+    createCreativeScript: (payload) => request('/creative/script', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    }),
+    getTtsCalibration: () => request('/creative/tts-calibration'),
+    // Phase 2 Gate 3 — the full chain: hooks → script → story →
+    // visuals → evidence → Shot Plan draft (persisted, Gate 4).
+    createCreativePlan: (payload) => request('/creative/plan', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    }),
+    // Phase 2 Gate 4 — editable Shot Plan: fetch, edit, reorder,
+    // approve fallbacks, approve the plan, render (idempotent).
+    getShotPlan: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}`),
+    updateShotPlan: (shotPlanId, payload) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+    }),
+    updateShotPlanScene: (shotPlanId, sceneId, payload) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+    }),
+    moveShotPlanScene: (shotPlanId, sceneId, payload) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/move`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    }),
+    approveShotPlanFallback: (shotPlanId, sceneId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/approve-fallback`, {
+        method: 'POST',
+    }),
+    approveShotPlan: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/approve`, {
+        method: 'POST',
+    }),
+    renderShotPlan: (shotPlanId, idempotencyKey) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/render`, {
+        method: 'POST',
+        // The server REQUIRES an Idempotency-Key: a double-submit with
+        // the same key returns the original job instead of a second
+        // render (closes the Phase 1 gap for the new flow).
+        ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
+    }),
+    getShotPlanStatus: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/status`),
     getVideoHistory: () => request('/generate/video/history'),
     getVideoHistoryItem: (generationId) => request(`/generate/video/history/${encodeURIComponent(generationId)}`),
     deleteVideoHistoryItem: async (generationId) => {

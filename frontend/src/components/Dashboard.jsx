@@ -10,6 +10,7 @@ import SocialPlatformIcon from './SocialPlatformIcon';
 import TimelinePreview from './TimelinePreview';
 import VideoEditor from './VideoEditor';
 import HookPicker from './HookPicker';
+import ShotPlanReview from './ShotPlanReview';
 
 const stripePromise = loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY);
 
@@ -753,6 +754,45 @@ function AIVideoModal({
   const [clipRows, setClipRows] = useState([createEmptyClip(1)]);
   const [showStartFreshModal, setShowStartFreshModal] = useState(false);
 
+  // ── Phase 2 Gate 4 — creative flow step 3: Shot Plan review ────────
+  // The plan is created by POST /api/creative/plan (the Gate 3 chain:
+  // hooks → script → story → visuals → evidence) and persisted by the
+  // server; the id below is all this modal needs to review, approve
+  // and render it. Reset whenever the modal opens with fresh data.
+  const [shotPlanId, setShotPlanId] = useState(null);
+  const [planGenerating, setPlanGenerating] = useState(false);
+  const [shotPlanError, setShotPlanError] = useState('');
+
+  const generateShotPlan = async () => {
+    const topic = (form?.topic || form?.niche || '').trim();
+    const hookText = (scriptState?.hook || '').trim();
+    if (!topic) {
+      setShotPlanError('Enter a topic first — the Shot Plan is built from it.');
+      return;
+    }
+    if (!hookText) {
+      setShotPlanError('Pick a hook first (Step 1) — the plan opens with it.');
+      return;
+    }
+    setShotPlanError('');
+    setPlanGenerating(true);
+    try {
+      const data = await api.createCreativePlan({
+        topic,
+        hook_text: hookText,
+        dry_run: form.dryRun !== false,
+      });
+      if (!data?.shot_plan_id) {
+        throw new Error('The server did not return a shot plan id.');
+      }
+      setShotPlanId(data.shot_plan_id);
+    } catch (err) {
+      setShotPlanError(err?.message || 'Could not generate the shot plan.');
+    } finally {
+      setPlanGenerating(false);
+    }
+  };
+
   // ── Step navigation ────────────────────────────────────────────────────
   // activeStep controls which step is DISPLAYED (1/2/3).
   // Data availability controls which steps are REACHABLE.
@@ -1200,6 +1240,34 @@ function AIVideoModal({
             dryRun={form.dryRun !== false}
             onPickHook={(text) => onScriptStateChange({ hook: text }, { markModified: true })}
           />
+          {/* Phase 2 Gate 4 — creative flow step 3: Shot Plan review →
+              approve → render. Runs the Gate 3 chain for the topic +
+              picked hook above and persists the draft; the review
+              component below is where each scene is edited, fallbacks
+              are approved, and the render is queued. */}
+          <div className="mb-6 p-4 rounded-xl bg-[#06070A] border border-[#27272A]">
+            <div className="text-[11px] font-bold text-[#71717A] uppercase tracking-widest">Step 3 — Shot Plan</div>
+            <div className="text-sm text-[#E4E4E7] font-semibold mt-1">Turn the topic + hook into an editable shot plan</div>
+            <div className="text-xs text-[#8B97B3] mt-1">
+              Runs hooks → script → story → visuals → evidence and saves the draft. Review each scene below, approve the plan, then render.
+            </div>
+            <div className="flex items-center gap-2 mt-3 flex-wrap">
+              <button
+                onClick={generateShotPlan}
+                disabled={planGenerating || loading || planning}
+                className="px-4 py-2 bg-[#1F6FEB] hover:bg-[#388bfd] disabled:opacity-40 rounded-lg text-white text-sm font-semibold"
+              >
+                {planGenerating ? 'Generating shot plan…' : shotPlanId ? 'Re-generate shot plan' : 'Generate shot plan'}
+              </button>
+              {shotPlanId && (
+                <span className="text-[11px] text-[#8B97B3] font-mono">plan {shotPlanId.slice(0, 8)}…</span>
+              )}
+            </div>
+            {shotPlanError && <p className="text-xs text-red-400 mt-2">{shotPlanError}</p>}
+          </div>
+          {shotPlanId && (
+            <ShotPlanReview shotPlanId={shotPlanId} dryRun={form.dryRun !== false} />
+          )}
           <div className="mb-3 flex items-center gap-2">
             <button
               onClick={() => setInputMode('script')}
