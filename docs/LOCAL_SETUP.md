@@ -1,0 +1,68 @@
+# ThreadAngle — local setup (Windows laptop)
+
+Run the whole app locally with one script. No Stripe, no paid APIs, no
+deploy. The live site is untouched by anything here.
+
+## Prerequisites
+
+- Python 3.12+ on PATH (`python --version`)
+- Node.js 20 LTS on PATH (`node --version`)
+- ffmpeg on PATH (`ffmpeg -version`)
+- Git, repo cloned (branch `feature/batch6-hook-visual`)
+
+The launcher checks all four and stops with a clear error if one is missing.
+
+## First run
+
+```powershell
+# 1. Copy the example env files and fill the REQUIRED keys:
+copy backend\.env.example backend\.env
+copy frontend\.env.example frontend\.env
+# 2. Start everything:
+powershell -ExecutionPolicy Bypass -File .\scripts\START_THREADANGLE_LAPTOP.ps1
+```
+
+Required keys in `backend/.env` (the startup log lists anything missing as
+`[WARN]`): `ANTHROPIC_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
+`JWT_SECRET`, and an SMTP user/password (`SMTP_USER`/`SMTP_PASSWORD`, or the
+`ZOHO_*` pair). Everything else has a safe default — see the comments in
+`backend/.env.example` (106 variables documented).
+
+**Stripe is intentionally left blank locally.** With no `STRIPE_SECRET_KEY`
+set, the backend boots without Stripe and `/api/payments` is disabled (the
+startup log says so). Only set Stripe keys on a machine that must serve
+payments. The frontend's `VITE_STRIPE_PUBLISHABLE_KEY` stays blank too.
+
+## How to start / stop
+
+- Start: the `.ps1` above. It opens two windows — backend
+  (`http://127.0.0.1:8000`, docs at `/docs`) and frontend
+  (`https://localhost:5173`, Vite self-signed cert — accept it once).
+  The backend runs in local mode (`VIDEO_GENERATION_DRY_RUN=0`,
+  `ENABLE_SERVER_VIDEO_RENDERING=1`); the repo defaults stay dry-run/off.
+- Stop: `Ctrl+C` in each window, or close the windows.
+
+## Logs
+
+`logs\backend-<timestamp>.log` and `logs\frontend-<timestamp>.log` in the
+repo root. The backend log also prints the startup env check and the
+`[startup.no_spend]` line showing the effective render/spend flags.
+
+## Recovering from a failed start
+
+| Symptom | Fix |
+|---|---|
+| `Port 8000/5173 is already in use` | Stop the old backend/frontend window (or the process named in the error) and re-run. |
+| `backend\.env not found` warning | Copy `backend\.env.example` to `backend\.env` and fill the REQUIRED keys. |
+| `'python' / 'node' / 'ffmpeg' was not found` | Install it, restart PowerShell, re-run. |
+| Backend window exits at once | Read its log in `logs\` — the startup env check names the missing key. |
+| `venv` broken / deps out of date | Delete `backend\venv` and re-run; the launcher recreates it and reinstalls `requirements.txt`. |
+| Frontend shows a blank page / API errors | Check `frontend\.env` has `VITE_API_URL=http://127.0.0.1:8000`, then restart the frontend window (Vite reads `.env` at startup). |
+
+## Notes
+
+- The backend binds `127.0.0.1` only — it is not reachable from other machines.
+- Never commit a real `.env` (both are git-ignored). Never paste real keys
+  into `.env.example` — dummy placeholders only.
+- Windows execution of the `.ps1` itself is verified on the OMEN laptop,
+  not on the Linux dev VM.
