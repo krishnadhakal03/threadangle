@@ -87,6 +87,7 @@ from utils.asset_router import (
     apply_routing,
     plan_routing_warnings,
     record_local_image_event,
+    record_local_video_event,
     route_plan,
 )
 from utils.cost import (
@@ -1103,6 +1104,16 @@ async def create_plan(
                 image_path=str(result["asset_ref"]),
                 seed=result.get("seed"),
             )
+        elif result["asset_source"] == "local-video" and not dry_run:
+            # Gate 8, Phase 3: the seed is in the filename AND in
+            # job_events, so the clip can be regenerated exactly.
+            await record_local_video_event(
+                db,
+                job_id=shot_plan_row.id,
+                scene_idx=int(scene_row.idx),
+                clip_path=str(result["asset_ref"]),
+                seed=result.get("seed"),
+            )
         elif result["asset_source"] == "runway" and not dry_run:
             await record_costs(
                 db,
@@ -1481,6 +1492,18 @@ async def route_shot_plan(
                 job_id=plan.id,
                 scene_idx=int(scene_row.idx),
                 image_path=str(result["asset_ref"]),
+                seed=result.get("seed"),
+            )
+        elif (
+            result["asset_source"] == "local-video"
+            and not dry_run
+        ):
+            # Gate 8, Phase 3: seed in the filename AND job_events.
+            await record_local_video_event(
+                db,
+                job_id=plan.id,
+                scene_idx=int(scene_row.idx),
+                clip_path=str(result["asset_ref"]),
                 seed=result.get("seed"),
             )
         elif (

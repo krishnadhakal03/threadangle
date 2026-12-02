@@ -17,7 +17,24 @@ Tier order (plan §Gate 5, §3 F8; Gate 5 adds the local-image tier):
      the motion-plate proposal below, with the reason recorded:
      the fallback is still proposed and approved, never
      substituted silently.
-  3. **Motion-plate** — the existing Pillow card builders (the
+  3. **Local-video** (Phase 3, Gate 8) — Wan 2.1 1.3B generation
+     on the laptop (``utils.local_video``), attempted only when
+     the tier is adopted (env ``WAN_ENABLED=1`` AND the registry
+     record ``adopted: true`` — both default off, decision
+     PENDING until the laptop micro-benchmark passes), the GPU is
+     available, the model is installed, the scene is short
+     (≤ 5 s), and the run is not dry-run. A generated clip sets
+     ``asset_source=local-video``, ``asset_status=matched`` with
+     ``asset_ref`` the MP4 path and the seed recorded in the
+     result (and in ``job_events`` by the caller). A failed
+     generation — or a refused one (model absent, tier not
+     adopted, scene too long) — falls back to the motion-plate
+     proposal below, with the reason recorded. A generation that
+     trips the kill condition (one 5 s clip > 10 min, or an OOM
+     offload cannot fix) disables the tier in-process and the
+     scene falls back the same way — a re-scope is a decision,
+     not a failure.
+  4. **Motion-plate** — the existing Pillow card builders (the
      non-stock path in ``video_pipeline.py``). A motion-plate is
      NEVER a silent match: it is proposed as exactly one fallback
      per unmatched scene (``asset_status=fallback-proposed``,
@@ -29,7 +46,7 @@ Tier order (plan §Gate 5, §3 F8; Gate 5 adds the local-image tier):
      does NOT count against the cap (Gate 5 cap-rule change; see
      ``plan_routing_warnings``). The cap is surfaced as a
      plan-level warning with the count, never applied silently.
-  4. **Cloud-AI hero** — ``select_runway_model()``
+  5. **Cloud-AI hero** — ``select_runway_model()``
      (``utils.visual_scoring``): hook scene or score >= 8, budget
      guardrail against the TRUE scene cost, approval-gated (the
      caller must mark hero scenes approved — see ``approvals``),
@@ -37,10 +54,13 @@ Tier order (plan §Gate 5, §3 F8; Gate 5 adds the local-image tier):
      router itself writes no ledger rows; it returns the planned
      ``credits_cost``). Hero only; never the default.
 
-No Wan local-video tier yet — that is Gate 8. The enum is
-``stock | local-image | motion-plate | runway`` (``local-video``
-joins the enum in Gate 5's model/UI change; the router tier lands
-in Gate 8).
+Gate 8 (DORMANT): the Wan local-video tier exists in the enum
+(``stock | local-image | local-video | motion-plate | runway``)
+and in the router below, but it is NOT adopted — the registry
+record ``wan-2.1-t2v-1.3b`` has ``adopted: false`` and the env
+flag ``WAN_ENABLED`` defaults to ``0``. The tier attempts
+nothing until the laptop micro-benchmark passes and both keys
+turn. The kill condition can disable it in-process at any time.
 
 THE RULE, ENFORCED (not a convention):
   * The router NEVER writes an ``asset_ref`` for an unmatched scene
@@ -73,7 +93,7 @@ import asyncio
 import logging
 from typing import Any
 
-from utils import local_image
+from utils import local_image, local_video
 from utils.cost import record_job_event
 from utils.model_registry import ModelNotInstalledError
 from utils.video_pipeline import _search_pexels_video, _search_pixabay_video
@@ -82,9 +102,12 @@ from utils.visual_scoring import MODEL_CREDITS, score_scene_heuristic, select_ru
 logger = logging.getLogger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────────────
-#: Phase 3, Gate 5: the local-image tier joins the enum. ``local-video``
-#: (Gate 8) is in the enum for the model/UI; the router tier lands then.
-ASSET_SOURCES = ("stock", "local-image", "motion-plate", "runway")
+#: Phase 3, Gate 8: the local-video tier joins the enum. Final
+#: tier order: stock → local-image → local-video → motion-plate
+#: → cloud-hero. The tier is DORMANT until the laptop
+#: micro-benchmark passes (registry ``adopted: false`` +
+#: ``WAN_ENABLED`` default ``0``).
+ASSET_SOURCES = ("stock", "local-image", "local-video", "motion-plate", "runway")
 #: Scenes that are real generated visuals, not filler plates — they do
 #: NOT count against the motion-plate cap (Gate 5 cap-rule change).
 GENERATED_VISUAL_SOURCES = ("local-image", "local-video")
@@ -340,6 +363,98 @@ async def _try_local_image(
     )
 
 
+# ── Local-video tier (Phase 3, Gate 8) ────────────────────────────────────
+
+def _local_video_prompt(scene: Any) -> str:
+    """Prompt for a Wan generation, from the Visual Director's
+    scene record: the visual description first, narration as the
+    fallback. (Wan takes no negative prompt in this tier.)"""
+    return str(
+        _field(scene, "visual_description", default="")
+        or _field(scene, "source_text", "narration_text", default="")
+        or ""
+    ).strip()
+
+
+async def _try_local_video(
+    scene: Any, run_id: str | None
+) -> tuple[str | None, int | None, str]:
+    """Attempt one Wan generation for a stock- and image-missed scene.
+
+    Returns ``(clip_path, seed, note)``. ``clip_path`` is set only
+    on success; ``note`` always explains what happened — a success
+    names the seed, a skip/refusal names the reason (a refused
+    model names the approved download command), a failure names
+    the error, and a kill-condition trip names the kill. The
+    caller falls back to the motion-plate proposal whenever
+    ``clip_path`` is ``None``; nothing here raises. Generation
+    runs in a thread (diffusers blocks the event loop).
+
+    Gates, in order: kill flag → tier adopted (env + registry)
+    → scene short (≤ 5 s) → GPU available → model installed →
+    prompt present. A long scene is never split here — it stays
+    stock / motion-plate; splitting is a render-time decision.
+    """
+    if local_video.is_killed():
+        return None, None, (
+            "Local-video skipped: kill condition tripped "
+            f"({local_video.kill_reason()}) — tier disabled. "
+        )
+    if not local_video.tier_enabled():
+        return None, None, (
+            "Local-video skipped: tier not adopted "
+            "(WAN_ENABLED=1 and registry adopted: true both "
+            "required; decision PENDING — laptop-only "
+            "micro-benchmark). "
+        )
+    duration = _scene_duration_s(scene)
+    if duration > local_video.MAX_SCENE_DURATION_S:
+        return None, None, (
+            f"Local-video skipped: scene is {duration:.1f}s — over "
+            f"the {local_video.MAX_SCENE_DURATION_S:.0f}s local-video "
+            "cap (longer scenes are split or stay stock). "
+        )
+    avail = local_video.availability()
+    if not avail["gpu_available"]:
+        return None, None, (
+            "Local-video skipped: no GPU available "
+            f"({avail['reason']}). "
+        )
+    if not avail["model_installed"]:
+        # Refused, loudly: the message names the approved download
+        # command (the model files are absent — never a silent
+        # download, never a silent fallback).
+        try:
+            local_video.require_model()
+        except ModelNotInstalledError as exc:
+            return None, None, f"Local-video refused: {exc}. "
+        return None, None, "Local-video refused: Wan model not installed. "
+    prompt = _local_video_prompt(scene)
+    if not prompt:
+        return None, None, (
+            "Local-video skipped: the scene has no visual description "
+            "or narration to prompt from. "
+        )
+    idx = int(_field(scene, "idx", default=0) or 0)
+    try:
+        path = await asyncio.to_thread(
+            local_video.generate_video,
+            prompt,
+            scene_idx=idx,
+            run_id=run_id,
+        )
+    except local_video.KillConditionTriggered as exc:
+        logger.error("[ASSET_ROUTER] local-video kill condition: %s", exc)
+        return None, None, f"Local-video KILL CONDITION: {exc}. "
+    except Exception as exc:  # noqa: BLE001 — a failed generation falls back
+        logger.warning("[ASSET_ROUTER] local-video generation failed: %s", exc)
+        return None, None, f"Local-video generation failed ({exc}); "
+    seed = local_video.parse_wan_seed(path)
+    return path, seed, (
+        f"Local video generated (Wan 2.1 1.3B, seed {seed}) at {path}. "
+    )
+
+
 # ── The router ───────────────────────────────────────────────────────────────
 
 async def route_scene(
@@ -362,10 +477,10 @@ async def route_scene(
     ``credits_cost``, ``visual_score``, ``runway_model``,
     ``queries_tried`` and ``fallback_query``.
 
-    Tier order: stock → local-image → motion-plate fallback →
-    cloud-AI hero (hero only when approved + budgeted + not
-    dry-run; hero is checked BEFORE stock so an approved hero scene
-    is never silently replaced by a stock clip). ``run_id`` scopes
+    Tier order: stock → local-image → local-video → motion-plate
+    fallback → cloud-AI hero (hero only when approved + budgeted
+    + not dry-run; hero is checked BEFORE stock so an approved
+    hero scene is never silently replaced by a stock clip). ``run_id`` scopes
     the generated-image output directory
     (``generated_videos/<run_id>/``); when omitted, the image goes
     to the ``sdxl`` staging directory.
@@ -533,7 +648,33 @@ async def route_scene(
             "seed": seed,
         }
 
-    # ── Tier 3: exactly one fallback — the motion-plate ─────────────
+    # ── Tier 3: local-video (Phase 3, Gate 8, DORMANT) ─────────────
+    # Stock missed AND no local image. Try a real generated clip —
+    # only when the tier is adopted, the GPU is available, the
+    # model is installed, the scene is short (≤ 5 s), and this is
+    # not a dry-run. A failed, refused, or kill-tripped generation
+    # falls back to the motion-plate proposal below, with the
+    # reason recorded — never a silent substitution. A kill trip
+    # disables the tier in-process (the note names it).
+    video_path, video_seed, video_note = await _try_local_video(scene, run_id)
+    if video_path:
+        reason = (
+            f"{hero_note}{broader_note}{local_note}{video_note}"
+            f"Seed {video_seed} recorded in the filename and in "
+            "job_events, so the clip can be regenerated exactly."
+        )
+        return {
+            **base,
+            "asset_source": "local-video",
+            "asset_ref": video_path,
+            "asset_status": "matched",
+            "reason": reason,
+            "allocation_reason": reason,
+            "seed": video_seed,
+        }
+    local_note = f"{local_note}{video_note}"
+
+    # ── Tier 4: exactly one fallback — the motion-plate ─────────────
     result = _motion_plate_fallback(
         scene, f"{hero_note}{broader_note}{local_note}"
     )
@@ -671,6 +812,32 @@ async def record_local_image_event(
         status="local-image",
         detail=(
             f"scene {scene_idx} local image (SDXL): {image_path} "
+            f"(seed {seed if seed is not None else 'unknown'})"
+        ),
+    )
+
+
+async def record_local_video_event(
+    session,
+    *,
+    job_id,
+    scene_idx: int,
+    clip_path: str,
+    seed: int | None,
+) -> None:
+    """Append the audit-trail row for a generated Wan clip.
+
+    Phase 3, Gate 8: the seed is recorded in the filename AND here,
+    so a clip can be regenerated exactly. The caller's transaction
+    is NOT committed here; the caller commits.
+    """
+    await record_job_event(
+        session,
+        job_id=job_id,
+        stage="asset-router",
+        status="local-video",
+        detail=(
+            f"scene {scene_idx} local video (Wan 2.1 1.3B): {clip_path} "
             f"(seed {seed if seed is not None else 'unknown'})"
         ),
     )

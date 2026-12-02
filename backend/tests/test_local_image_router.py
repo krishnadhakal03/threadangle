@@ -277,7 +277,15 @@ def test_generate_image_pipeline_error_propagates_unchanged():
 
 
 def test_asset_sources_enum_order():
-    assert ASSET_SOURCES == ("stock", "local-image", "motion-plate", "runway")
+    # Gate 8: final tier order — local-video sits after
+    # local-image, before motion-plate.
+    assert ASSET_SOURCES == (
+        "stock",
+        "local-image",
+        "local-video",
+        "motion-plate",
+        "runway",
+    )
 
 
 def test_stock_hit_never_calls_generation(monkeypatch):
