@@ -271,3 +271,178 @@ def test_validate_output_fails_missing_file(tmp_path):
     result = validate_output(tmp_path / "does-not-exist.mp4", 6.0)
     assert result["ok"] is False
     assert "missing" in result["reason"], result
+
+
+# ── Assembly uses get_encoder() ───────────────────────────────────────
+
+from utils import video_pipeline  # noqa: E402
+from utils.video_pipeline import (  # noqa: E402
+    ScenePlan,
+    _image_to_mp4,
+    assemble_video,
+    assemble_video_ffmpeg,
+)
+
+NVENC_ARGS = ("h264_nvenc", ["-preset", "p4", "-cq", "23", "-pix_fmt", "yuv420p"])
+
+
+def _make_scene_clip(path: Path, duration: float = 6.0) -> Path:
+    return _make_video(path, duration=duration, size="1080x1920")
+
+
+def _make_scene(idx: int, start: float, end: float, clip: Path) -> ScenePlan:
+    return ScenePlan(
+        idx=idx,
+        start=start,
+        end=end,
+        part="body",
+        source_text="test narration",
+        subtitle="TEST",
+        visual_description="test scene",
+        keywords=["test"],
+        energy="calm",
+        clip_path=str(clip),
+    )
+
+
+def _make_audio_fixture(path: Path, duration: float = 6.0) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"sine=frequency=440:duration={duration}",
+            "-ar", "44100", "-ac", "2", str(path),
+        ],
+        check=True, timeout=60,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return path
+
+
+def _probe(path: Path) -> dict:
+    out = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,width,height",
+            "-show_entries", "format=duration",
+            "-of", "json", str(path),
+        ],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    return json.loads(out.stdout)
+
+
+def test_assemble_ffmpeg_builds_nvenc_command(monkeypatch, tmp_path):
+    """Mocked NVENC selection -> the ffmpeg command carries
+    h264_nvenc + p4/cq (and no libx264/crf). The encode itself is
+    faked here (subprocess mocked); the real-encode behaviour is
+    covered by the fallback test below."""
+    clip = _make_scene_clip(tmp_path / "clip.mp4")
+    audio = _make_audio_fixture(tmp_path / "audio.mp3")
+    scenes = [_make_scene(0, 0.0, 3.0, clip), _make_scene(1, 3.0, 6.0, clip)]
+    calls: list[list] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr(
+        video_pipeline, "get_encoder", lambda quality=None: NVENC_ARGS
+    )
+    monkeypatch.setattr(video_pipeline, "_ffprobe_duration", lambda p: 6.0)
+    with patch("subprocess.run", side_effect=_fake_run):
+        result = assemble_video_ffmpeg(
+            scenes, run_id=f"gate4-cmd-{uuid.uuid4().hex[:8]}",
+            audio_path=str(audio),
+        )
+    encode_cmds = [c for c in calls if "-filter_complex" in c]
+    assert len(encode_cmds) == 1, calls
+    cmd = encode_cmds[0]
+    assert "-c:v" in cmd and "h264_nvenc" in cmd, cmd
+    assert "-preset" in cmd and "p4" in cmd, cmd
+    assert "-cq" in cmd and "23" in cmd, cmd
+    assert "-crf" not in cmd and "libx264" not in cmd, cmd
+    assert result["video_path"].endswith(".mp4")
+
+
+def test_assemble_with_mocked_nvenc_produces_valid_mp4_via_fallback(
+    monkeypatch, tmp_path, capsys
+):
+    """Mocked NVENC selection, REAL ffmpeg: this VM has no NVIDIA
+    driver, so the NVENC attempt fails for real and the existing
+    MoviePy/libx264 fallback must still produce a valid MP4. The
+    test asserts the fallback (assembler == 'moviepy') — it never
+    claims an NVENC encode happened."""
+    clip = _make_scene_clip(tmp_path / "clip.mp4")
+    audio = _make_audio_fixture(tmp_path / "audio.mp3")
+    scenes = [_make_scene(0, 0.0, 3.0, clip), _make_scene(1, 3.0, 6.0, clip)]
+    run_id = f"gate4-fallback-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(
+        video_pipeline, "get_encoder", lambda quality=None: NVENC_ARGS
+    )
+    result = assemble_video(
+        scenes, run_id=run_id, audio_path=str(audio)
+    )
+    video_path = Path(result["video_path"])
+    try:
+        # The MoviePy fallback result carries no "assembler" key —
+        # only the ffmpeg fast path returns assembler="ffmpeg".
+        # So "not ffmpeg" + a valid file + the fast-path-failed log
+        # line is the honest fallback signal.
+        assert result.get("assembler") != "ffmpeg", result
+        assert video_path.exists()
+        probe = _probe(video_path)
+        video_stream = next(
+            s for s in probe["streams"] if s["codec_type"] == "video"
+        )
+        assert (video_stream["width"], video_stream["height"]) == (1080, 1920)
+        assert any(
+            s["codec_type"] == "audio" for s in probe["streams"]
+        )
+        assert float(probe["format"]["duration"]) == pytest.approx(6.0, abs=0.5)
+        captured = capsys.readouterr()
+        assert "ffmpeg fast-path failed" in captured.out, captured.out
+    finally:
+        base = BACKEND_DIR / "generated_videos"
+        for p in base.glob(f"*{run_id}*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def test_image_to_mp4_with_mocked_nvenc_still_produces_valid_mp4(
+    monkeypatch, tmp_path
+):
+    """Plate path with mocked NVENC selection: on this VM the ffmpeg
+    NVENC attempt fails and the MoviePy fallback produces the file;
+    on a real GPU the ffmpeg attempt succeeds. Either way the
+    output is a valid 1080x1920 MP4."""
+    from PIL import Image
+
+    png = tmp_path / "plate.png"
+    Image.new("RGB", (1080, 1920), (232, 232, 232)).save(png)
+    out = tmp_path / "plate.mp4"
+    monkeypatch.setattr(
+        video_pipeline, "get_encoder", lambda quality=None: NVENC_ARGS
+    )
+    result = _image_to_mp4(png, out, duration=2.0)
+    assert out.exists()
+    probe = _probe(out)
+    video_stream = next(
+        s for s in probe["streams"] if s["codec_type"] == "video"
+    )
+    assert (video_stream["width"], video_stream["height"]) == (1080, 1920)
+    assert set(result) == {"ffmpeg_success", "fallback_used"}
+
+
+def test_image_to_mp4_unmocked_still_uses_libx264_on_this_vm(tmp_path):
+    """Unmocked sanity: the real probe on this VM selects libx264,
+    so the ffmpeg plate path succeeds directly (no fallback)."""
+    from PIL import Image
+
+    png = tmp_path / "plate.png"
+    Image.new("RGB", (1080, 1920), (232, 232, 232)).save(png)
+    out = tmp_path / "plate.mp4"
+    result = _image_to_mp4(png, out, duration=2.0)
+    assert result == {"ffmpeg_success": True, "fallback_used": False}, result
+    assert out.exists()

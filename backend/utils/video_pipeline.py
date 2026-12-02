@@ -25,6 +25,7 @@ except Exception:
 # --- AI video import ---
 from .ai_video import fetch_runwayml_clip
 from .runwayml_client import RunwayMLQuotaError, runway_credits_for
+from .video_encoder import get_encoder  # Phase 3, Gate 4: NVENC / libx264
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -1098,6 +1099,10 @@ def _ffmpeg_image_to_mp4(
         f":d=1:s={FAST_TARGET_W}x{FAST_TARGET_H}:fps={render_fps},"
         "format=yuv420p"
     )
+    # Phase 3, Gate 4: encoder via get_encoder() (NVENC where usable,
+    # libx264 otherwise). Quality stays 20 — this gate changes the
+    # codec selection, not the plate quality.
+    codec, encoder_args = get_encoder(quality="20")
     cmd = [
         "ffmpeg",
         "-y",
@@ -1112,13 +1117,8 @@ def _ffmpeg_image_to_mp4(
         "-vf",
         vf,
         "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
+        codec,
+        *encoder_args,
         "-movflags",
         "+faststart",
         str(out_path),
@@ -3466,12 +3466,16 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
         cmd += ["-i", str(audio_path), "-map", f"{len(valid)}:a",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-shortest"]
     crf = os.getenv("VIDEO_FFMPEG_CRF", "21")
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf,
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    # Phase 3, Gate 4: encoder via get_encoder() (NVENC where usable,
+    # libx264 otherwise). Quality stays the VIDEO_FFMPEG_CRF value
+    # (CRF for libx264, CQ for NVENC) — this gate changes the codec
+    # selection, not the output quality.
+    codec, encoder_args = get_encoder(quality=crf)
+    cmd += ["-c:v", codec, *encoder_args, "-movflags", "+faststart",
             "-threads", str(max(2, os.cpu_count() or 4)),
             str(final_path)]
 
-    print(f"[VIDEO] ffmpeg fast-path: {len(valid)} scenes → {final_path}")
+    print(f"[VIDEO] ffmpeg fast-path ({codec}): {len(valid)} scenes → {final_path}")
     try:
         subprocess.run(cmd, check=True, timeout=900,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
