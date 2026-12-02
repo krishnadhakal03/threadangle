@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, JSON, Text, Boolean, Date, Time, Float
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, JSON, Text, Boolean, Date, Time, Float, Index
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from database import Base
@@ -247,3 +247,69 @@ class ABTest(Base):
     variants_json = Column(Text, nullable=True)          # JSON list of variant dicts
     winner_variant_id = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class CostLedger(Base):
+    """One row per (generation, provider) charge — planned estimate AND
+    actual (post-call) figure side by side (Phase 1, Gate 5).
+
+    This is the ONLY place cost is recorded: every code path that used
+    to write Generation.runway_credits_used / elevenlabs_credits_used /
+    total_cost_usd directly now goes through utils.cost.record_costs(),
+    which upserts this row and then syncs those Generation columns as a
+    rollup of the ledger. Planned is the pre-call estimate (e.g. scene
+    credits_cost, script length for ElevenLabs); actual is what the
+    provider really burned (client-reported Runway credits, the TTS
+    provider that actually delivered the audio). Actual is NULL until
+    the call has happened — a NULL actual means "not yet known", never
+    "zero". A dry-run records planned = actual = 0 (nothing was spent).
+
+    Idempotency (same mechanism as Gate 4's BatchJob key, applied to
+    costs): a retried/duplicate submission re-records the SAME
+    (generation_id, provider, resource) row — record_costs() upserts on
+    that key and the unique index below rejects a second row — so one
+    job can never produce two sets of cost records.
+    """
+    __tablename__ = "cost_ledger"
+
+    id = Column(Integer, primary_key=True, index=True)
+    generation_id = Column(Integer, ForeignKey("generations.id"), nullable=False)
+    provider = Column(String, nullable=False)   # "runway" | "elevenlabs"
+    resource = Column(String, nullable=False)   # e.g. "runway video generation (3 scenes, gen4.5)"
+    planned_cost_usd = Column(Float, default=0.0)
+    actual_cost_usd = Column(Float, nullable=True)
+    credits_planned = Column(Float, default=0.0)
+    credits_actual = Column(Float, nullable=True)
+    recorded_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_cost_ledger_generation_provider", "generation_id", "provider"),
+        Index(
+            "ix_cost_ledger_generation_provider_resource",
+            "generation_id", "provider", "resource",
+            unique=True,
+        ),
+    )
+
+
+class JobEvents(Base):
+    """Durable per-job event log (Phase 1, Gate 5).
+
+    One row per notable job transition (batch done/failed/cancelled,
+    generation cancelled, ...). ``job_id`` is stored as text so it can
+    name either a BatchJob (uuid string) or a Generation (integer id) —
+    there is deliberately no foreign key, because a job is polymorphic
+    (see routes/jobs.py). Writers use utils.cost.record_job_event().
+    """
+    __tablename__ = "job_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(String, nullable=False)
+    stage = Column(String, nullable=False)      # e.g. "batch", "generation"
+    status = Column(String, nullable=False)     # e.g. "done", "failed", "cancelled"
+    detail = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_job_events_job_created", "job_id", "created_at"),
+    )

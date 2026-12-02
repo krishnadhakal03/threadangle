@@ -162,6 +162,7 @@ async def refresh_batch_progress(session, batch_id: str):
     # cancelled (DELETE /api/jobs/{id}) keeps that status — a later
     # refresh must never overwrite it with "done", even if every item
     # was eventually attempted. Counters are still synced.
+    previous_status = batch.status
     if (
         total > 0
         and (completed + failed) >= total
@@ -180,5 +181,21 @@ async def refresh_batch_progress(session, batch_id: str):
             )[:500]
         if batch.completed_at is None:
             batch.completed_at = datetime.utcnow()
+    # Gate 5: a genuine terminal transition is a durable job event
+    # (JobEvents), so the batch's end state is in the event log as well
+    # as on the row. A refresh that changes nothing records nothing.
+    if batch.status != previous_status and batch.status in {"done", "failed"}:
+        from utils.cost import record_job_event
+
+        await record_job_event(
+            session,
+            job_id=batch.id,
+            stage="batch",
+            status=batch.status,
+            detail=(
+                f"{completed}/{total} videos succeeded, {failed} failed."
+                + (f" {batch.error_message}" if batch.error_message else "")
+            ),
+        )
     await session.commit()
     return batch

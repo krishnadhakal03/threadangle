@@ -185,6 +185,16 @@ async def cancel_job(
     else:
         if not row.error_message:
             row.error_message = "Cancelled by the user before it started."
+    # Gate 5: a user cancel is a durable job event (JobEvents).
+    from utils.cost import record_job_event
+
+    await record_job_event(
+        session=db,
+        job_id=row.id,
+        stage=kind,
+        status="cancelled",
+        detail="Cancelled by the user before it started.",
+    )
     await db.commit()
     return {
         "job_id": row.id,
