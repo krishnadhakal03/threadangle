@@ -2224,12 +2224,16 @@ export default function Dashboard({ mode = 'generate' }) {
     setBatchLoading(true);
     setVideoError('');
     try {
+      // Gate 6: one stable Idempotency-Key per submission — generated
+      // once here, so a retry/double-click dedups server-side (Gate 4)
+      // instead of queueing a second batch.
+      const idempotencyKey = crypto.randomUUID();
       const data = await api.generateVideoBatch({
         topics,
         duration: videoForm.duration_seconds || 45,
         style: videoForm.scene_mode || 'stock',
         niche: videoForm.niche || 'general',
-      });
+      }, idempotencyKey);
       setBatchResult(data);
     } catch (err) {
       setVideoError(err.message || 'Failed to queue batch videos.');
@@ -2370,6 +2374,10 @@ export default function Dashboard({ mode = 'generate' }) {
       if (videoPreview?.preview_id && previewScenes.length > 0) {
         // Background task — queued successfully. Keep modal open so plan/preview
         // are preserved and the user can retry if the background task fails.
+        // Gate 6: one stable Idempotency-Key per submission (sent with
+        // the request; server-side dedup for this endpoint is a
+        // follow-up — only the batch endpoint dedups today, Gate 4).
+        const idempotencyKey = crypto.randomUUID();
         const queue = await api.generateVideoFromPreview({
           preview_id: videoPreview.preview_id,
           approved_scenes: previewScenes,
@@ -2390,7 +2398,7 @@ export default function Dashboard({ mode = 'generate' }) {
             cta: scriptState.cta,
             user_modified: videoScriptModified,
           } : null,
-        });
+        }, idempotencyKey);
 
         setVideoResult({
           success: true,
@@ -2769,6 +2777,48 @@ export default function Dashboard({ mode = 'generate' }) {
     const interval = setInterval(poll, 3000);
     return () => clearInterval(interval);
   }, [activeGenerationId]);
+
+  // Gate 6: poll GET /api/jobs/{batch_id} every 3s while a batch is
+  // running — the batch submit returns immediately, so progress must
+  // come from the durable jobs API (Gate 4), not only the manual
+  // "Refresh Status" button. The jobs API returns total/completed/
+  // failed; total maps to the batch UI's total_videos and processing
+  // is derived (total - completed - failed). Polling stops at a
+  // terminal status (done/failed/cancelled), when history/analytics/
+  // credits are refreshed once.
+  useEffect(() => {
+    const batchId = batchResult?.batch_id;
+    const status = batchResult?.status;
+    if (!batchId || !status || ['done', 'failed', 'cancelled'].includes(status)) return;
+    const poll = async () => {
+      try {
+        const job = await api.getJobStatus(batchId);
+        setBatchResult((prev) => {
+          if (!prev) return prev;
+          const total = job.total ?? prev.total_videos ?? 0;
+          const completed = job.completed ?? prev.completed ?? 0;
+          const failed = job.failed ?? prev.failed ?? 0;
+          return {
+            ...prev,
+            ...job,
+            total_videos: total,
+            completed,
+            failed,
+            processing: Math.max(total - completed - failed, 0),
+          };
+        });
+        if (['done', 'failed', 'cancelled'].includes(job.status)) {
+          loadVideoHistory();
+          loadVideoAnalytics();
+          loadApiCredits();
+        }
+      } catch {
+        // ignore network errors during polling
+      }
+    };
+    const interval = setInterval(poll, 3000);
+    return () => clearInterval(interval);
+  }, [batchResult?.batch_id, batchResult?.status]);
 
   const filteredVideoHistory = videoHistory.filter((item) => {
     const search = videoHistorySearch.trim().toLowerCase();

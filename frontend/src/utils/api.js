@@ -88,9 +88,14 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
     }),
-    generateVideoFromPreview: (payload) => request('/generate/video/generate-from-preview', {
+    generateVideoFromPreview: (payload, idempotencyKey) => request('/generate/video/generate-from-preview', {
         method: 'POST',
         body: JSON.stringify(payload),
+        // Gate 6: a stable key per submission. NOTE: only the batch
+        // endpoint dedups on this header server-side today (Gate 4);
+        // /video/generate-from-preview ignores it — server-side dedup
+        // there is a follow-up, not part of this gate.
+        ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     }),
     regenerateSceneImage: (payload) => request('/generate/regenerate-scene-image', {
         method: 'POST',
@@ -135,11 +140,17 @@ export const api = {
     }),
     getVideoAnalytics: () => request('/generate/analytics'),
     getApiCredits: () => request('/generate/video/credits'),
-    generateVideoBatch: (payload) => request('/generate/video/batch', {
+    generateVideoBatch: (payload, idempotencyKey) => request('/generate/video/batch', {
         method: 'POST',
         body: JSON.stringify(payload),
+        // Gate 6: a stable key per submission, so a double-click / retry
+        // hits the server-side dedup (Gate 4) instead of a second batch.
+        ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     }),
     getVideoBatchStatus: (batchId) => request(`/generate/video/batch/${encodeURIComponent(batchId)}`),
+    // Gate 6: durable job status (Gate 4 jobs API) — the batch poller
+    // in Dashboard.jsx reads this until the batch reaches a terminal state.
+    getJobStatus: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
     getVideoHistory: () => request('/generate/video/history'),
     getVideoHistoryItem: (generationId) => request(`/generate/video/history/${encodeURIComponent(generationId)}`),
     deleteVideoHistoryItem: async (generationId) => {

@@ -12,7 +12,6 @@ const SocialConnections = () => {
   const { confirm: confirmDialog } = useDialog();
   const [error, setError] = useState('');
   const [connectingPlatform, setConnectingPlatform] = useState(null);
-  const [instagramDebug, setInstagramDebug] = useState(null);
   const LINKEDIN_ONLY_MODE = true;
   const unavailableReasons = {
     twitter: {
@@ -108,19 +107,6 @@ const SocialConnections = () => {
 
     setConnectingPlatform('instagram');
     setError('');
-    setInstagramDebug(null);
-
-    const runInstagramDebug = async (token) => {
-      try {
-        const debug = await request(`/auth/instagram/debug-pages?token=${encodeURIComponent(token)}`, {
-          method: 'GET',
-        });
-        setInstagramDebug(debug?.summary || null);
-      } catch (debugErr) {
-        console.warn('Instagram debug endpoint failed:', debugErr);
-        setInstagramDebug(null);
-      }
-    };
 
     const doLogin = () => {
       window.FB.login((response) => {
@@ -138,7 +124,6 @@ const SocialConnections = () => {
           body: JSON.stringify({ access_token: accessToken }),
         })
           .then(() => {
-            setInstagramDebug(null);
             return refetch();
           })
           .catch((err) => {
@@ -146,7 +131,6 @@ const SocialConnections = () => {
             const msg = err.message || '';
             if (msg.includes('No Facebook Pages')) {
               setError('NO_PAGES');
-              runInstagramDebug(accessToken);
             } else {
               setError(`Instagram connection failed: ${msg}`);
             }
@@ -325,26 +309,6 @@ const SocialConnections = () => {
                 {connectingPlatform === 'instagram' ? 'Connecting…' : '🔄 Try Again (Fresh Login)'}
               </button>
 
-              {instagramDebug && (
-                <div className="mt-3 text-left bg-[#09090B] rounded-xl p-3 space-y-1 border border-red-500/20">
-                  <p className="text-[#71717A] text-xs font-medium uppercase tracking-wide mb-2">Facebook Debug Summary</p>
-                  <p className="text-red-300 text-xs">
-                    Short-token page count: <strong>{instagramDebug.short_page_count ?? 0}</strong>
-                  </p>
-                  <p className="text-red-300 text-xs">
-                    Long-token page count: <strong>{instagramDebug.long_page_count ?? 'n/a'}</strong>
-                  </p>
-                  <p className="text-red-300 text-xs break-words">
-                    Short-token user: <strong>{instagramDebug.short_me?.name || 'unknown'} ({instagramDebug.short_me?.id || 'no-id'})</strong>
-                  </p>
-                  <p className="text-red-300 text-xs break-words">
-                    Hint: <strong>{instagramDebug.hint || 'No hint available'}</strong>
-                  </p>
-                  <p className="text-red-300 text-xs break-words">
-                    Granted permissions: <strong>{(instagramDebug.granted_permissions || []).join(', ') || 'none'}</strong>
-                  </p>
-                </div>
-              )}
             </div>
           ) : (error || fetchError)}
         </div>

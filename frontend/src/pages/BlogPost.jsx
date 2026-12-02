@@ -23,7 +23,7 @@ const BlogPost = () => {
     const [nlInputShake, setNlInputShake] = useState(false);
     const [showSignupModal, setShowSignupModal] = useState(false);
 
-    const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const API_BASE = import.meta.env.VITE_API_URL || '';
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     const handleNlSubscribe = async () => {

@@ -68,7 +68,7 @@ const AutoPostScheduler = ({ generationId, onClose, onScheduled }) => {
       // Combine date and time into ISO datetime
       const scheduledDateTime = new Date(`${scheduleDate}T${scheduleTime}`).toISOString();
 
-      const response = await request(`/api/generate/${generationId}/schedule-auto-post`, {
+      const response = await request(`/generate/${generationId}/schedule-auto-post`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import GoogleAuthButton from './GoogleAuthButton';
 import ThreadangleLogo from './ThreadangleLogo';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE = import.meta.env.VITE_API_URL || '';
 
 const SignupModal = ({ isOpen, onClose }) => {
     const navigate = useNavigate();
@@ -53,7 +53,7 @@ const SignupModal = ({ isOpen, onClose }) => {
             const data = await res.json();
             if (res.ok && (data.access_token || data.success)) {
                 if (data.access_token) {
-                    localStorage.setItem('token', data.access_token);
+                    localStorage.setItem('tf_token', data.access_token);
                 }
                 setStatus('success');
                 setTimeout(() => {
