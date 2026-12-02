@@ -250,6 +250,30 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+_SECTION_LABEL_RE = re.compile(r"\[(?:HOOK|BODY|CTA)\]", re.I)
+
+
+def strip_script_labels(text: str) -> str:
+    """Remove [HOOK]/[BODY]/[CTA] section labels from narration/caption text.
+
+    Gate 6: the plan/preview script is stored WITH these markers (the
+    script_seed is "[HOOK]\\n...\\n\\n[BODY]\\n..."), but they are
+    structure for the planner, not words to speak. Two TTS sites used
+    to feed the raw marked script to the voice, so the voice read
+    "hook" aloud and Whisper captioned it. Apply this at every TTS /
+    caption entry point (routes/generate.py script_text assignments,
+    utils/caption_generator.generate_ass_from_scenes).
+
+    Only standalone bracketed markers are removed (case-insensitive);
+    the ordinary words hook/body/cta and any other bracketed text are
+    left untouched. Whitespace is collapsed, so removing a marker never
+    leaves double spaces or stray blank lines.
+    """
+    if not text:
+        return ""
+    return _clean_text(_SECTION_LABEL_RE.sub(" ", text))
+
+
 def _timestamp_to_seconds(value: str) -> Optional[float]:
     raw = _clean_text(value)
     if not raw:

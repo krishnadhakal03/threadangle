@@ -56,6 +56,7 @@ from utils.video_pipeline import (
     make_scene_response,
     new_run_id,
     render_thumbnail,
+    strip_script_labels,
 )
 
 # Import the TTS function directly
@@ -2653,10 +2654,16 @@ async def generate_video_from_approved_preview(
             generation.error_message = diagnostic_reason
             # Gate 5: a dry-run spends $0, and the ledger says so —
             # planned is the preview's estimate, actual is 0.
-            dry_run_script = (script or "").strip() or " ".join(
-                str(s.get("subtitle") or s.get("source_text") or "").strip()
-                for s in scenes
-            ).strip()
+            # Gate 6: the dry-run ledger bills planned TTS chars — count
+            # the words that would actually be spoken, not the [HOOK] /
+            # [BODY] / [CTA] structure markers.
+            dry_run_script = strip_script_labels(
+                (script or "").strip()
+                or " ".join(
+                    str(s.get("subtitle") or s.get("source_text") or "").strip()
+                    for s in scenes
+                ).strip()
+            )
             dry_run_planned_credits = round(
                 sum(float(s.get("credits_cost", 0) or 0) for s in scenes), 2
             )
@@ -2702,10 +2709,19 @@ async def generate_video_from_approved_preview(
                 await _upd(20, "Footage mode detected — building stock clips...", "stock")
                 run_id = new_run_id()
 
-                script_text = (script or "").strip() or " ".join(
-                    str(scene.get("subtitle") or scene.get("source_text") or "").strip()
-                    for scene in scenes
-                ).strip()
+                # Gate 6: strip [HOOK]/[BODY]/[CTA] labels BEFORE TTS and
+                # BEFORE captioning. script_text feeds the voiceover, the
+                # beat segmentation, the per-scene captions, the SEO
+                # metadata and the billing char counts below — one strip
+                # here covers all of them. (/video/free already builds
+                # its text from parsed parts, so it needs no change.)
+                script_text = strip_script_labels(
+                    (script or "").strip()
+                    or " ".join(
+                        str(scene.get("subtitle") or scene.get("source_text") or "").strip()
+                        for scene in scenes
+                    ).strip()
+                )
 
                 audio_path = None
                 audio_warning = None
@@ -3974,7 +3990,11 @@ async def _generate_single_video_background(batch_id: str, request: GenerateVide
             duration_seconds = resolve_duration_seconds(parts, request.duration_seconds)
             assert_video_duration_allowed(duration_seconds)
             run_id = new_run_id()
-            script_text = authoritative_script or f"{parts.hook} {parts.body} {parts.cta}"
+            # Gate 6: strip [HOOK]/[BODY]/[CTA] labels BEFORE TTS — the
+            # raw authoritative_script is the marked plan script, and
+            # the voice must never read the markers aloud. The parsed
+            # parts fallback is already label-free.
+            script_text = strip_script_labels(authoritative_script) or f"{parts.hook} {parts.body} {parts.cta}"
 
             audio_path = None
             tts_result = None  # Gate 5: the actual TTS provider (for honest billing)

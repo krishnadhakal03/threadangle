@@ -1,8 +1,17 @@
 name: Threadangle CI
 
-# Runs the video-pipeline dry-run tests on every pull request.
+# Runs the FULL backend test suite on every pull request.
 # Production deploys stay on the existing manual "Deploy Threadangle"
 # workflow (workflow_dispatch -> EC2 branch deploy).
+#
+# Gate 6: the test job used to run only
+# tests/test_video_pipeline_dryrun.py. It now runs the whole suite
+# (tests/test_instagram_deep.py was moved out of the suite in Gate 6 —
+# it runs live checks on collection — so there is nothing to exclude).
+# The suite fails fast unless JWT_SECRET and ENCRYPTION_KEY are set
+# (Gate 2), so both are set to dummy values as job env. Proxy vars are
+# unset before pytest: a bracketed NO_PROXY value breaks httpx client
+# construction on some hosts (Gate 1).
 
 on:
   pull_request:
@@ -12,17 +21,22 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      JWT_SECRET: test-secret
+      ENCRYPTION_KEY: oVh1jVPegT55NXD44C49ygRAInnGDy4N6jFDMUC68_o=
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install backend deps
         run: |
           cd backend
           pip install -r requirements.txt
           pip install pytest pytest-asyncio
-      - name: Run video-pipeline dry-run tests
+      - name: Run full backend test suite
         run: |
           cd backend
-          python -m pytest tests/test_video_pipeline_dryrun.py -q
+          env -u http_proxy -u https_proxy -u no_proxy -u NO_PROXY \
+            python -m pytest tests/ -q

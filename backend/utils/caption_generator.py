@@ -48,8 +48,9 @@ _ASS_STYLE = (
     "1,"                # shadow
     "2,"                # alignment = bottom-centre (\an2)
     "30,30,"            # marginL, marginR
-    "460,"              # marginV from bottom — places captions in the 3rd quarter
-                        # (PlayResY=1280: 460px up = ~64% from top, above all platform UI)
+    "500,"              # marginV from bottom — places captions in the 3rd quarter
+                        # (PlayResY=1280: 500px up clears YouTube's bottom UI;
+                        # Gate 6: was 460, which sat under the UI overlay)
     "1"                 # encoding
 )
 
@@ -729,6 +730,15 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     global_caption_cursor = 0.0
     for scene in scenes:
         text = (getattr(scene, "subtitle", None) or getattr(scene, "source_text", None) or "").strip()
+        # Gate 6: strip [HOOK]/[BODY]/[CTA] labels BEFORE caption
+        # generation — the last gate before ASS output. (Lazy import:
+        # utils.video_pipeline lazily imports this module, so a top-level
+        # import here would be circular.)
+        try:
+            from utils.video_pipeline import strip_script_labels
+        except Exception:
+            from backend.utils.video_pipeline import strip_script_labels  # type: ignore
+        text = strip_script_labels(text)
         # Encoding fix (approved): normalize mojibake em dash sequence before caption generation.
         text = text.replace("â€”", "—")
         if not text:
