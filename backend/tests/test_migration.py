@@ -57,38 +57,53 @@ SNAPSHOT = (
 )
 MIGRATIONS_DIR = BACKEND_DIR / "migrations"
 
-# Gate 0 (Phase 4): migration 0007 part 1 creates one table with NO ORM
-# model in models.py — by design, because the gate's no-integration
-# rule forbids the model from existing yet. The migrated DB therefore
-# has exactly one table models.py does not define; its columns must
-# match the plan Appendix C part-1 list. (The table name is
-# deliberately not spelled out here: the Gate 0 grep rule counts any
-# mention outside the allowed paths.)
-_MIGRATION_ONLY_TABLE_COLUMNS = [
-    "id",
-    "pipeline",
-    "scene",
-    "duration_s",
-    "wall_time_s",
-    "peak_ram_mb",
-    "peak_cpu_pct",
-    "visual_score",
-    "safe_zone_pass",
-    "typography_ease",
-    "notes",
-    "created_at",
-]
+# Gate 0 (Phase 4) + Gate 2 (Phase 4): migrations 0007 part 1 and 0008
+# each create one table with NO ORM model in models.py — by design,
+# because the gates' no-integration rule forbids the models from
+# existing yet. The migrated DB therefore has exactly two tables
+# models.py does not define; their columns must match the plan
+# Appendix C part-1 / part-2 lists. (The table names are deliberately
+# not spelled out here: the Gate 0 grep rule counts any mention
+# outside the allowed paths.)
+_MIGRATION_ONLY_TABLE_COLUMNS = {
+    "remotion_benchmark_runs": [
+        "id",
+        "pipeline",
+        "scene",
+        "duration_s",
+        "wall_time_s",
+        "peak_ram_mb",
+        "peak_cpu_pct",
+        "visual_score",
+        "safe_zone_pass",
+        "typography_ease",
+        "notes",
+        "created_at",
+    ],
+    "render_stage_timings": [
+        "id",
+        "job_id",
+        "stage",
+        "started_at",
+        "duration_ms",
+        "detail",
+        "created_at",
+    ],
+}
 
 
 def _assert_schema_matches_models(db_path: Path) -> None:
-    """Migrated schema matches models.py, except the single
-    migration-only table from 0007 part 1 (no ORM model by design):
-    that table's columns must match the Appendix C part-1 list."""
+    """Migrated schema matches models.py, except the two
+    migration-only tables from 0007 part 1 + 0008 (no ORM models by
+    design): those tables' columns must match the Appendix C lists."""
     model = _model_columns()
     actual = _db_columns(db_path)
     extra = sorted(set(actual) - set(model))
-    assert len(extra) == 1, extra
-    assert sorted(actual[extra[0]]) == sorted(_MIGRATION_ONLY_TABLE_COLUMNS)
+    assert len(extra) == 2, extra
+    for table in extra:
+        assert sorted(actual[table]) == sorted(
+            _MIGRATION_ONLY_TABLE_COLUMNS[table]
+        ), table
     assert sorted(set(actual) & set(model)) == sorted(model)
     for table, cols in model.items():
         assert sorted(actual[table]) == sorted(cols), table
@@ -286,7 +301,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
     report = run_migrations(db_path)
 
     assert report["previous_version"] == 0
-    assert report["current_version"] == 7
+    assert report["current_version"] == 8
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
@@ -295,20 +310,21 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         "0005_phase2_followups.sql",
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
+        "0008_phase4_reliability.sql",
     ]
-    assert _user_version(db_path) == 7
+    assert _user_version(db_path) == 8
     # Schema still exactly matches models.py (names + types).
     _assert_schema_matches_models(db_path)
     # 0001 is a no-op on this snapshot (schema already matched), but
     # 0002 genuinely adds columns and 0003 + 0004 genuinely add tables,
     # so the dump MUST change — by exactly the 0002 + 0003 + 0004 +
-    # 0006 + 0007 additions and nothing else: the CREATE TABLE lines for
+    # 0006 + 0007 + 0008 additions and nothing else: the CREATE TABLE lines for
     # generations and batch_jobs are replaced by versions carrying the
-    # new columns, the seven new CREATE TABLE lines (cost_ledger,
+    # new columns, the eight new CREATE TABLE lines (cost_ledger,
     # job_events, hook_sets, shot_plans, shot_scenes, benchmark_runs,
-    # + the 0007 part-1 table) appear, plus the eighteen new CREATE
+    # + the 0007 part-1 table + the 0008 table) appear, plus the nineteen new CREATE
     # [UNIQUE] INDEX lines (1 from 0002, 5 from 0003, 3 from 0004
-    # Gate 1, 6 from 0004 Gate 4, 2 from 0006, 1 from 0007). No row
+    # Gate 1, 6 from 0004 Gate 4, 2 from 0006, 1 from 0007, 1 from 0008). No row
     # and no other table/index may
     # differ (user_version is not part of the dump).
     after_lines = _dump_lines(db_path)
@@ -320,7 +336,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
         or line.startswith("CREATE TABLE batch_jobs")
         for line in removed
     )
-    assert len(added) == 27, added
+    assert len(added) == 29, added
     assert any(
         line.startswith("CREATE TABLE generations")
         and "progress_json" in line
@@ -440,7 +456,7 @@ def test_0001_applies_to_snapshot_copy(tmp_path):
 def test_0001_builds_fresh_db_matching_models(tmp_path):
     db_path = tmp_path / "fresh.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 7
+    assert report["current_version"] == 8
     assert report["applied"] == [
         "0001_baseline.sql",
         "0002_job_persistence.sql",
@@ -449,14 +465,16 @@ def test_0001_builds_fresh_db_matching_models(tmp_path):
         "0005_phase2_followups.sql",
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
+        "0008_phase4_reliability.sql",
     ]
     _assert_schema_matches_models(db_path)
     # 18 indexes from 0001 + the (user_id, idempotency_key) unique index
     # from 0002 + the 5 cost_ledger / job_events indexes from 0003 +
     # the 3 hook_sets indexes from 0004 Gate 1 + the 6 shot_plans /
     # shot_scenes indexes from 0004 Gate 4 + the 2 benchmark_runs
-    # indexes from 0006 (Gate 9) + the 1 index from 0007 (Gate 0).
-    assert len(_db_indexes(db_path)) == 36
+    # indexes from 0006 (Gate 9) + the 1 index from 0007 (Gate 0) +
+    # the 1 index from 0008 (Gate 2).
+    assert len(_db_indexes(db_path)) == 37
 
 
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
@@ -470,7 +488,7 @@ def test_old_schema_gains_exactly_missing_columns(tmp_path):
 
     report = run_migrations(db_path)
 
-    assert report["current_version"] == 7
+    assert report["current_version"] == 8
     added = sorted(
         line.split("added column ", 1)[1]
         for line in report["actions"]
@@ -521,16 +539,17 @@ def test_rerun_is_noop(tmp_path):
         "0005_phase2_followups.sql",
         "0006_benchmark_runs.sql",
         "0007_phase4_quality.sql",
+        "0008_phase4_reliability.sql",
     ]
     dump_after_first = _dump_hash(db_path)
 
     second = run_migrations(db_path)
 
     assert second["applied"] == []
-    assert second["previous_version"] == 7
-    assert second["current_version"] == 7
+    assert second["previous_version"] == 8
+    assert second["current_version"] == 8
     assert _dump_hash(db_path) == dump_after_first
-    assert _user_version(db_path) == 7
+    assert _user_version(db_path) == 8
 
 
 def test_no_such_column_after_migration(tmp_path):
@@ -693,7 +712,8 @@ def test_boot_applies_migration_and_serves_health(tmp_path):
     assert "migration 0005_phase2_followups.sql applied" in result.stderr
     assert "migration 0006_benchmark_runs.sql applied" in result.stderr
     assert "migration 0007_phase4_quality.sql applied" in result.stderr
-    assert _user_version(db_path) == 7
+    assert "migration 0008_phase4_reliability.sql applied" in result.stderr
+    assert _user_version(db_path) == 8
     _assert_schema_matches_models(db_path)
 
 
@@ -705,7 +725,7 @@ def test_0004_hook_sets_round_trip(tmp_path):
 
     db_path = tmp_path / "hooksets.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 7
+    assert report["current_version"] == 8
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine
@@ -778,7 +798,7 @@ def test_0004_shot_plan_round_trip(tmp_path):
     unmatched, approved/user_edited False) and reads them back."""
     db_path = tmp_path / "shotplans.db"
     report = run_migrations(db_path)
-    assert report["current_version"] == 7
+    assert report["current_version"] == 8
     assert "0004_phase2_creative.sql" in report["applied"]
 
     from sqlalchemy import create_engine
