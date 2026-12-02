@@ -1,0 +1,60 @@
+{
+  "beats": [
+    {
+      "instruction": "Say the picked hook verbatim as the opening line, then at most one short sentence. This is the first 3 seconds — the viewer decides here.",
+      "label": "Hook",
+      "min_seconds": 2,
+      "role": "hook",
+      "target_seconds": 3
+    },
+    {
+      "instruction": "Set up the test in plain words: what it is, what the viewer needs (nothing, a chair, a wall), and how long it takes. No result yet.",
+      "label": "Test setup",
+      "min_seconds": 3,
+      "role": "tension",
+      "target_seconds": 6
+    },
+    {
+      "instruction": "Walk through the attempt as it happens — the counting, the effort, the point where it gets hard. Build tension; do not reveal the result.",
+      "label": "Attempt / struggle",
+      "min_seconds": 4,
+      "role": "tension",
+      "target_seconds": 10
+    },
+    {
+      "instruction": "Reveal the result now, in the last 3 seconds before the loop dare: the number, what it means, and the one-line takeaway. Only here — never earlier.",
+      "label": "Result reveal",
+      "min_seconds": 3,
+      "role": "payoff",
+      "target_seconds": 5
+    },
+    {
+      "instruction": "End with a dare that loops the video: try it now, count your reps, comment your number below.",
+      "label": "Loop dare",
+      "min_seconds": 2,
+      "role": "loop",
+      "target_seconds": 3
+    }
+  ],
+  "default_target_seconds": 30,
+  "description": "Hook → test setup → attempt/struggle → result reveal in the last 3 seconds → loop dare. The first BodyTruth format.",
+  "display_name": "BodyTruth Test",
+  "dry_run_templates": {
+    "Test setup": "Here is the test: {topic}. No equipment, thirty seconds, and your body does the talking.",
+    "Attempt / struggle": "Stand up, sit down, and keep going. Count every rep — this is where it gets hard.",
+    "Result reveal": "Your number tells you where you stand — and most people are surprised by theirs.",
+    "Loop dare": "Try it now, count your reps, and comment your number below."
+  },
+  "extend_lines": {
+    "loop": "Try it now and comment your number below.",
+    "payoff": "That number is your baseline — remember it.",
+    "tension": "Keep going — count every rep out loud."
+  },
+  "name": "bodytruth_test",
+  "trim_priority": [
+    "tension",
+    "loop",
+    "payoff",
+    "hook"
+  ]
+}
