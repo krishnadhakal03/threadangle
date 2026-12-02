@@ -480,6 +480,14 @@ def test_T7_missing_assets():
     assert check_missing_assets(
         [{"idx": 0, "asset_source": "motion-plate", "asset_ref": None}]
     )["status"] == "pass"
+    # Runway is generated at render (asset_ref is a model tag like
+    # "runway:gen4.5", not a file): no file needed at render start.
+    assert check_missing_assets(
+        [{"idx": 0, "asset_source": "runway", "asset_ref": "runway:gen4.5"}]
+    )["status"] == "pass"
+    assert check_missing_assets(
+        [{"idx": 0, "asset_source": "runway", "asset_ref": None}]
+    )["status"] == "pass"
     # Stock with no ref is resolved by the stock fetch at render.
     assert check_missing_assets(
         [{"idx": 0, "asset_source": "stock", "asset_ref": None}]

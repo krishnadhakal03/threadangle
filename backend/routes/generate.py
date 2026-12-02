@@ -63,6 +63,7 @@ from utils.video_pipeline import (
 # Import the TTS function directly
 from routes.voice_gen import generate_voice, VoiceGenRequest
 from utils.youtube_seo import generate_youtube_metadata
+from utils.quality_evaluator import is_export_blocked, report_from_json
 from auth import require_full_access_user
 from utils.render_guard import (
     acquire_render_slot,
@@ -4379,6 +4380,23 @@ async def download_export_bundle(
     generation = row.scalar_one_or_none()
     if not generation or not generation.video_file:
         raise HTTPException(status_code=404, detail="Video not found.")
+
+    # Phase 4, Gate 5 — a failing technical QA check blocks export.
+    # No report (a render from before Gate 5) means nothing to block
+    # on; a recorded override unblocks. 409 names the failed checks
+    # instead of failing silently.
+    qa_report = report_from_json(generation.qa_report_json)
+    if qa_report is not None and is_export_blocked(qa_report):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Export blocked by the QA report: technical check(s) "
+                f"{', '.join(qa_report.get('technical_failed') or [])} "
+                "failed. Record an override with a reason "
+                "(POST /api/creative/shot-plan/{plan_id}/qa-override) "
+                "to export anyway."
+            ),
+        )
 
     video_path = _resolve_generated_file(generation.video_file)
     if video_path is None:

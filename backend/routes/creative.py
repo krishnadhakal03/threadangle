@@ -132,6 +132,7 @@ from utils.tts_calibration import get_calibration
 from utils.shot_plan_render import run_shot_plan_render
 from utils.visual_director import build_shot_plan
 from utils.evidence_director import direct_evidence
+from utils.quality_evaluator import apply_override, report_from_json
 
 logger = logging.getLogger(__name__)
 
@@ -1962,4 +1963,103 @@ async def get_shot_plan_status(
         "batch_status": batch_status,
         "generation_stage": generation_stage,
         "progress": progress,
+    }
+
+
+@router.get("/shot-plan/{plan_id}/qa-report")
+async def get_shot_plan_qa_report(
+    plan_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Phase 4, Gate 5 — the stored QA report for a plan's render
+    (read-only). 404 when the plan has no render yet, or when the
+    render wrote no report — a report is never fabricated here."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.generation_id is None:
+        raise HTTPException(
+            status_code=404, detail="Shot plan has no render yet"
+        )
+    gen_result = await db.execute(
+        select(Generation).where(Generation.id == plan.generation_id)
+    )
+    gen = gen_result.scalar_one_or_none()
+    if gen is None:
+        raise HTTPException(
+            status_code=404, detail="Shot plan has no render yet"
+        )
+    report = report_from_json(gen.qa_report_json)
+    if report is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No QA report stored for this render yet",
+        )
+    return {
+        "plan_id": plan.id,
+        "generation_id": gen.id,
+        "qa_report": report,
+    }
+
+
+@router.post("/shot-plan/{plan_id}/qa-override")
+async def override_shot_plan_qa(
+    plan_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Phase 4, Gate 5 — record a ONE-TIME override of a blocked
+    export (the override rule: explicit, never silent, no bulk, no
+    second override). The reason is required; the override is
+    stamped onto the stored report (``overridden_by`` /
+    ``override_reason`` / ``override_at``) and recorded in
+    ``job_events``. 409 when nothing is blocked or the report is
+    already overridden; 400 when the reason is missing."""
+    reason = str(
+        payload.get("override_reason") or payload.get("reason") or ""
+    ).strip()
+    if not reason:
+        raise HTTPException(
+            status_code=400, detail="override_reason is required"
+        )
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.generation_id is None:
+        raise HTTPException(
+            status_code=404, detail="Shot plan has no render yet"
+        )
+    gen_result = await db.execute(
+        select(Generation).where(Generation.id == plan.generation_id)
+    )
+    gen = gen_result.scalar_one_or_none()
+    if gen is None:
+        raise HTTPException(
+            status_code=404, detail="Shot plan has no render yet"
+        )
+    report = report_from_json(gen.qa_report_json)
+    if report is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No QA report stored for this render yet",
+        )
+    try:
+        updated = apply_override(
+            report,
+            overridden_by=current_user.email,
+            override_reason=reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    gen.qa_report_json = json.dumps(updated, sort_keys=True)
+    await record_job_event(
+        db,
+        job_id=gen.batch_id or plan.id,
+        stage="qa-override",
+        status="override-recorded",
+        detail=f"QA override by {current_user.email}: {reason}",
+    )
+    await db.commit()
+    return {
+        "plan_id": plan.id,
+        "generation_id": gen.id,
+        "qa_report": updated,
     }

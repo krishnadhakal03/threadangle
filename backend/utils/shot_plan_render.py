@@ -83,6 +83,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -120,6 +121,12 @@ from utils.render_stages import (
     record_stage_timing,
     resolve_db_path,
     tts_stage_name,
+)
+from utils.quality_evaluator import (
+    DISCLAIMER as QA_DISCLAIMER,
+    check_missing_assets,
+    evaluate_video,
+    report_to_json,
 )
 from utils.runwayml_client import RunwayMLClient
 from utils.video_encoder import validate_output
@@ -619,6 +626,26 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             await _fail(factory, plan_id, user_id, error)
             return {"status": "failed", "error": error}
 
+    # 5. QA T7 (Phase 4, Gate 5): every scene's asset_ref resolves
+    # to a real file on disk BEFORE the slot is acquired — fail
+    # fast, naming the scene, before any TTS or render spend. (The
+    # asset-prep stage still re-checks local files after TTS; this
+    # check moves the failure earlier, it does not replace it.)
+    t7 = check_missing_assets(
+        [
+            {
+                "idx": s.idx,
+                "asset_source": s.asset_source,
+                "asset_ref": s.asset_ref,
+            }
+            for s in scenes
+        ]
+    )
+    if t7["status"] == "fail":
+        error = f"QA T7 — missing assets before render: {t7['detail']}"
+        await _fail(factory, plan_id, user_id, error)
+        return {"status": "failed", "error": error}
+
     _record("worker_checks", _t_worker_checks)
 
     # ── Acquire the render slot BEFORE any TTS ─────────────────────
@@ -942,6 +969,67 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 f"({validation['details'].get('duration_s', 0):.2f}s, "
                 "1080x1920, audio present)"
             )
+            # ── Gate 5: QA report, written BEFORE the plan is
+            # marked done. Technical failures block EXPORT (the
+            # export-bundle endpoint enforces it), never the render
+            # itself — a render that assembled and validated still
+            # completes with its report attached. The evaluation
+            # itself must never fail the render: an evaluator error
+            # stores an error report and logs loudly instead.
+            try:
+                qa_report = await asyncio.to_thread(
+                    evaluate_video,
+                    video_path,
+                    planned_duration_s=planned_s,
+                    scenes=[
+                        {
+                            "idx": s.idx,
+                            "start_s": s.start_s,
+                            "end_s": s.end_s,
+                            "part": s.part,
+                            "narration_text": s.narration_text,
+                            "on_screen_text": s.on_screen_text,
+                            "visual_description": s.visual_description,
+                            "asset_source": s.asset_source,
+                            "asset_ref": s.asset_ref,
+                        }
+                        for s in scenes
+                    ],
+                    evidence=plan.evidence_json,
+                    caption_ass_path=render.get("subtitle_path"),
+                )
+            except Exception as exc:  # noqa: BLE001 — report, don't fail
+                print(
+                    f"[SHOTPLAN_RENDER] {plan_id} QA evaluation "
+                    f"failed: {exc} — storing an error report"
+                )
+                qa_report = {
+                    "version": 1,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "video_path": video_path,
+                    "planned_duration_s": planned_s,
+                    "duration_s": video_dur,
+                    "technical": [],
+                    "creative": [],
+                    "technical_passed": 0,
+                    "technical_failed": [],
+                    "technical_skipped": [],
+                    "creative_flags": [],
+                    "export_blocked": False,
+                    "blocked_by": [],
+                    "overridden_by": None,
+                    "override_reason": None,
+                    "override_at": None,
+                    "evaluation_error": str(exc)[:500],
+                    "disclaimer": QA_DISCLAIMER,
+                }
+            generation.qa_report_json = report_to_json(qa_report)
+            print(
+                f"[SHOTPLAN_RENDER] {plan_id} QA report: "
+                f"{qa_report['technical_passed']}/8 technical passed, "
+                f"blocked={qa_report['export_blocked']}, "
+                f"creative flags={qa_report['creative_flags']}"
+            )
             generation.status = "success"
             generation.video_file = video_path
             generation.video_thumbnail = render.get("thumbnail_path")
@@ -998,6 +1086,34 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 stage="shot-plan-render",
                 status="render-done",
                 detail=f"shot plan {plan.id} rendered → {video_path}",
+            )
+            # Gate 5: the QA report is visible in job_events too —
+            # a blocked export names its failed checks here.
+            await record_job_event(
+                db,
+                job_id=batch_id or plan.id,
+                stage="qa-report",
+                status=(
+                    "qa-blocked"
+                    if qa_report["export_blocked"]
+                    else "qa-complete"
+                ),
+                detail=(
+                    "QA report: "
+                    f"{qa_report['technical_passed']}/8 technical passed"
+                    + (
+                        f"; blocked by "
+                        f"{','.join(qa_report['blocked_by'])}"
+                        if qa_report["export_blocked"]
+                        else ""
+                    )
+                    + (
+                        "; creative flags: "
+                        f"{','.join(qa_report['creative_flags'])}"
+                        if qa_report["creative_flags"]
+                        else ""
+                    )
+                ),
             )
             await db.commit()
             if batch_id:

@@ -309,12 +309,16 @@ def check_missing_assets(scenes) -> dict:
 
     Rules (no silent substitution, no invented asset):
       * ``motion-plate`` builds its plate at render — no file needed.
+      * ``runway`` is generated at render (the hero clip; its
+        ``asset_ref`` is a model tag like ``runway:gen4.5``, not a
+        file) — no file needed at render start. A failed hero
+        generation fails the render visibly at that step.
       * ``stock`` with no ref is resolved by the stock fetch at
         render (a failed fetch fails the render visibly there);
         an http(s) ref is remote and validated by that same fetch.
         A LOCAL stock ref must exist.
-      * ``local-image`` / ``local-video`` / ``runway`` name a file
-        the render needs — a missing ref (or a missing file) fails.
+      * ``local-image`` / ``local-video`` name a file the render
+        needs — a missing ref (or a missing file) fails.
       * Any other source with a local ref must have the file.
     """
     scenes = [_scene_dict(s) for s in (scenes or [])]
@@ -327,6 +331,11 @@ def check_missing_assets(scenes) -> dict:
         if source == "motion-plate":
             resolved.append(
                 {"scene_idx": idx, "asset_source": source, "how": "plate built at render"}
+            )
+            continue
+        if source == "runway":
+            resolved.append(
+                {"scene_idx": idx, "asset_source": source, "how": "hero generated at render"}
             )
             continue
         if not ref:
@@ -364,7 +373,7 @@ def check_missing_assets(scenes) -> dict:
                     "scene_idx": idx,
                     "asset_source": source,
                     "asset_ref": ref,
-                    "reason": f"scene {idx} asset file missing: {ref}",
+                    "reason": f"scene {idx} ({source}) asset file missing: {ref}",
                 }
             )
     if not scenes:
