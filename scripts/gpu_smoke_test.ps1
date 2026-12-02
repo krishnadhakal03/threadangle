@@ -1,8 +1,8 @@
-# ThreadAngle Phase 3 — Gate 0 laptop GPU smoke test (OMEN-ONLY).
+# ThreadAngle Phase 3 - Gate 0 laptop GPU smoke test (OMEN-ONLY).
 #
 # Proves the GPU foundation BEFORE any model work. If any check fails,
-# Phase 3 STOPS — no downloads, no installs, no further work until the
-# foundation is fixed (Phase 3 plan §4, Gate 0).
+# Phase 3 STOPS - no downloads, no installs, no further work until the
+# foundation is fixed (Phase 3 plan -4, Gate 0).
 #
 # Run from the repo root on the OMEN laptop, in PowerShell:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\gpu_smoke_test.ps1
@@ -10,8 +10,8 @@
 # What it does:
 #   * Creates/uses the SEPARATE backend\venv-gpu venv (never the base venv)
 #     and installs torch cu128 into it ONLY if a CUDA torch build is not
-#     already present — it never reinstalls a working torch blindly.
-#   * Runs checks S1–S6 exactly as the plan defines them. Each check prints
+#     already present - it never reinstalls a working torch blindly.
+#   * Runs checks S1-S6 exactly as the plan defines them. Each check prints
 #     PASS/FAIL with its actual output.
 #   * Writes the full record to logs\gpu-smoke-test-<timestamp>.txt.
 #   * On failure of any check it prints the plan's fix hint and exits 1.
@@ -20,7 +20,7 @@
 # never downloads models. The torch version that passes S4 is the version
 # Gate 1 pins in backend/requirements-gpu.txt (floor 2.9.1+cu128).
 
-# ── Repo location ────────────────────────────────────────────────────────────
+# -- Repo location ------------------------------------------------------------
 # The script lives in <repo>\scripts\, so the repo root is its parent folder.
 # Fallback: the current directory, if it contains a backend\ folder.
 $RepoRootOverride = ""
@@ -62,33 +62,33 @@ $script:FailedChecks = @()
 
 function Pass {
     param([string]$Check, [string]$Detail)
-    Write-Log "[$Check] PASS — $Detail" -Color Green
+    Write-Log "[$Check] PASS - $Detail" -Color Green
 }
 
 function Fail-Check {
     param([string]$Check, [string]$Detail)
-    Write-Log "[$Check] FAIL — $Detail" -Color Red
+    Write-Log "[$Check] FAIL - $Detail" -Color Red
     $script:FailedChecks += $Check
 }
 
-# Fix hints, straight from the plan (§4 Gate 0). Printed at the end for
+# Fix hints, straight from the plan (-4 Gate 0). Printed at the end for
 # every check that failed; the run exits non-zero.
 $FixHints = @{
     S1 = "S1 fix: if nvidia-smi shows the Radeon 610M iGPU only, set Windows Graphics Settings -> python.exe -> High performance (NVIDIA) and re-check. If nvidia-smi is missing or the driver is older than 621.47, install/update the NVIDIA Studio driver (621.47+) from nvidia.com."
     S2 = "S2 fix: install Python 3.10-3.14 64-bit from python.org (the backend uses 3.12) and make sure `python` on PATH is that install."
     S3 = "S3 fix: install a full ffmpeg build with NVENC (gyan.dev full build) and make sure `ffmpeg` on PATH is that build. The gate fails until h264_nvenc is listed."
     S4 = "S4 fix: update the NVIDIA driver, or reinstall torch cu128 in backend\venv-gpu (delete the venv and re-run this script). Never 'install an older torch and hope'."
-    S5 = "S5 fix: if total VRAM is far below ~8192 MB, the GPU may be the wrong device (Radeon iGPU) — see the S1 fix. Record the exact number either way; it is the VRAM budget every later gate works against."
+    S5 = "S5 fix: if total VRAM is far below ~8192 MB, the GPU may be the wrong device (Radeon iGPU) - see the S1 fix. Record the exact number either way; it is the VRAM budget every later gate works against."
     S6 = "S6 fix: free at least 30 GB on C: (models total ~25 GB + working space). Move files off C: or uninstall unused apps, then re-run."
 }
 
-Write-Log "ThreadAngle Phase 3 — Gate 0 GPU smoke test"
+Write-Log "ThreadAngle Phase 3 - Gate 0 GPU smoke test"
 Write-Log "Repo root: $RepoRoot"
 Write-Log "Log file:  $LogFile"
 Write-Log "Started:   $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Write-Log ""
 
-# ── Pre-flight: python + ffmpeg must exist at all ────────────────────────────
+# -- Pre-flight: python + ffmpeg must exist at all ----------------------------
 foreach ($cmd in @("python", "ffmpeg")) {
     if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
         Write-Log "FATAL: '$cmd' was not found on PATH. Install it, restart PowerShell, and re-run this script." -Color Red
@@ -97,9 +97,9 @@ foreach ($cmd in @("python", "ffmpeg")) {
     }
 }
 
-# ── Torch install (part of Gate 0, before S4) ────────────────────────────────
+# -- Torch install (part of Gate 0, before S4) --------------------------------
 # SEPARATE venv-gpu, never the base venv. Install only if a CUDA torch
-# build is not already present — never reinstall blindly.
+# build is not already present - never reinstall blindly.
 $VenvDir    = Join-Path $BackendDir "venv-gpu"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 
@@ -115,7 +115,7 @@ if (-not (Test-Path $VenvPython)) {
 
 $TorchCuda = & $VenvPython -c "import torch; print(torch.version.cuda)" 2>$null
 if (($LASTEXITCODE -ne 0) -or ([string]::IsNullOrWhiteSpace($TorchCuda)) -or ($TorchCuda.Trim() -eq "None")) {
-    Write-Log "No CUDA torch build in backend\venv-gpu (check output: '$TorchCuda'). Installing torch cu128 — this is the only install this script performs."
+    Write-Log "No CUDA torch build in backend\venv-gpu (check output: '$TorchCuda'). Installing torch cu128 - this is the only install this script performs."
     & $VenvPython -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
     if ($LASTEXITCODE -ne 0) {
         Write-Log "FATAL: torch cu128 install failed (pip exited $LASTEXITCODE). Check the pip output above and re-run." -Color Red
@@ -129,10 +129,10 @@ if (($LASTEXITCODE -ne 0) -or ([string]::IsNullOrWhiteSpace($TorchCuda)) -or ($T
 }
 Write-Log ""
 
-# ── S1: nvidia-smi shows RTX 5070 Laptop, ~8GB VRAM, driver 621.47+ ─────────
+# -- S1: nvidia-smi shows RTX 5070 Laptop, ~8GB VRAM, driver 621.47+ ---------
 Write-Log "--- S1: nvidia-smi ---"
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-    Fail-Check "S1" "nvidia-smi not found on PATH — no NVIDIA driver/GPU visible to this shell."
+    Fail-Check "S1" "nvidia-smi not found on PATH - no NVIDIA driver/GPU visible to this shell."
 } else {
     $SmiFull = nvidia-smi 2>&1 | Out-String
     Write-LogLines $SmiFull
@@ -150,12 +150,12 @@ if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
         if ($DriverVer -lt [version]"621.47") { $ok = $false; Write-Log "  driver $DriverVer is older than the 621.47 minimum" }
         if ($VramMiB -lt 7000) { $ok = $false; Write-Log "  total VRAM ${VramMiB} MiB is far below the expected ~8192 MiB" }
         if ($ok) { Pass "S1" "$GpuName, driver $DriverVer, ${VramMiB} MiB VRAM" }
-        else     { Fail-Check "S1" "$GpuName, driver $DriverVer, ${VramMiB} MiB VRAM — see notes above" }
+        else     { Fail-Check "S1" "$GpuName, driver $DriverVer, ${VramMiB} MiB VRAM - see notes above" }
     }
 }
 Write-Log ""
 
-# ── S2: python 3.10–3.14, 64-bit ─────────────────────────────────────────────
+# -- S2: python 3.10-3.14, 64-bit ---------------------------------------------
 Write-Log "--- S2: python version + 64-bit ---"
 $PyVersionOut = (python --version 2>&1) -join ""
 Write-Log "python --version: $PyVersionOut"
@@ -175,7 +175,7 @@ if (-not $vm.Success) {
 }
 Write-Log ""
 
-# ── S3: ffmpeg present AND h264_nvenc listed ────────────────────────────────
+# -- S3: ffmpeg present AND h264_nvenc listed --------------------------------
 Write-Log "--- S3: ffmpeg + NVENC encoder ---"
 $FfmpegFirst = (ffmpeg -version 2>&1 | Select-Object -First 1) -join ""
 Write-Log "ffmpeg: $FfmpegFirst"
@@ -184,16 +184,16 @@ if ($Nvenc) {
     Write-LogLines ($Nvenc -join "`n")
     Pass "S3" "ffmpeg present, h264_nvenc listed"
 } else {
-    Fail-Check "S3" "ffmpeg present but h264_nvenc NOT listed by 'ffmpeg -encoders' — this build has no NVENC support."
+    Fail-Check "S3" "ffmpeg present but h264_nvenc NOT listed by 'ffmpeg -encoders' - this build has no NVENC support."
 }
 Write-Log ""
 
-# ── S4 + S5: torch probe (backend\scripts\gpu_probe.py, venv-gpu python) ────
+# -- S4 + S5: torch probe (backend\scripts\gpu_probe.py, venv-gpu python) ----
 Write-Log "--- S4/S5: torch probe (backend\scripts\gpu_probe.py) ---"
 $ProbePath = Join-Path $BackendDir "scripts\gpu_probe.py"
 if (-not (Test-Path $ProbePath)) {
-    Fail-Check "S4" "probe script missing: $ProbePath — pull the latest repo state and re-run."
-    Fail-Check "S5" "probe script missing: $ProbePath — pull the latest repo state and re-run."
+    Fail-Check "S4" "probe script missing: $ProbePath - pull the latest repo state and re-run."
+    Fail-Check "S5" "probe script missing: $ProbePath - pull the latest repo state and re-run."
 } else {
     $ProbeOut = & $VenvPython $ProbePath 2>&1 | Out-String
     $ProbeExit = $LASTEXITCODE
@@ -206,14 +206,14 @@ if (-not (Test-Path $ProbePath)) {
     if (($ProbeExit -eq 0) -and ($CudaAvail -eq "True") -and ($DeviceName -match "RTX 5070")) {
         Pass "S4" "torch $TorchVersion, cuda available = True, device = $DeviceName"
     } else {
-        Fail-Check "S4" "torch $TorchVersion, cuda available = $CudaAvail, device = $DeviceName, probe exit = $ProbeExit — expected a torch version, True, and 'NVIDIA GeForce RTX 5070 Laptop GPU'."
+        Fail-Check "S4" "torch $TorchVersion, cuda available = $CudaAvail, device = $DeviceName, probe exit = $ProbeExit - expected a torch version, True, and 'NVIDIA GeForce RTX 5070 Laptop GPU'."
     }
     if ($TotalMB -ne "") {
         $TotalMBInt = [int]$TotalMB
         if (($TotalMBInt -ge 7000) -and ($TotalMBInt -le 9000)) {
             Pass "S5" "total VRAM = $TotalMB MB (expected ~8192 MB)"
         } else {
-            Fail-Check "S5" "total VRAM = $TotalMB MB — expected ~8192 MB."
+            Fail-Check "S5" "total VRAM = $TotalMB MB - expected ~8192 MB."
         }
     } else {
         Fail-Check "S5" "probe did not report total memory (output above)."
@@ -224,7 +224,7 @@ if (-not (Test-Path $ProbePath)) {
 }
 Write-Log ""
 
-# ── S6: ≥ 30 GB free on C: ──────────────────────────────────────────────────
+# -- S6: - 30 GB free on C: --------------------------------------------------
 Write-Log "--- S6: free disk on C: ---"
 $DriveC = Get-PSDrive C -ErrorAction SilentlyContinue
 if (-not $DriveC) {
@@ -233,19 +233,19 @@ if (-not $DriveC) {
     $FreeGB = [math]::Round($DriveC.Free / 1GB, 2)
     Write-Log "C: free: $FreeGB GB (total $([math]::Round($DriveC.Used / 1GB + $FreeGB, 2)) GB)"
     if ($FreeGB -ge 30) { Pass "S6" "$FreeGB GB free on C: (>= 30 GB)" }
-    else                { Fail-Check "S6" "only $FreeGB GB free on C: — need >= 30 GB." }
+    else                { Fail-Check "S6" "only $FreeGB GB free on C: - need >= 30 GB." }
 }
 Write-Log ""
 
-# ── Verdict ──────────────────────────────────────────────────────────────────
+# -- Verdict ------------------------------------------------------------------
 Write-Log "Finished: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 if ($script:FailedChecks.Count -eq 0) {
     Write-Log "Gate 0: ALL CHECKS PASSED (S1-S6)" -Color Green
-    Write-Log "Record the torch version from S4 above — Gate 1 pins it in backend\requirements-gpu.txt."
+    Write-Log "Record the torch version from S4 above - Gate 1 pins it in backend\requirements-gpu.txt."
     Write-Log "Full record: $LogFile"
     exit 0
 } else {
-    Write-Log "Gate 0: FAILED — failed checks: $($script:FailedChecks -join ', ')" -Color Red
+    Write-Log "Gate 0: FAILED - failed checks: $($script:FailedChecks -join ', ')" -Color Red
     Write-Log "Phase 3 STOPS until the foundation is fixed. Fix hints:"
     foreach ($c in $script:FailedChecks) { Write-Log "  $($FixHints[$c])" -Color Yellow }
     Write-Log "Full record: $LogFile"

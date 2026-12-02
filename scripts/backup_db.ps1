@@ -1,13 +1,13 @@
-# backup_db.ps1 — ThreadAngle SQLite backup, Windows (Phase 1, Gate 3).
+# backup_db.ps1 - ThreadAngle SQLite backup, Windows (Phase 1, Gate 3).
 #
 # Backs up backend\threadangle.db with sqlite3's online `.backup` (safe
-# against a live WAL database — never copy the .db file directly),
+# against a live WAL database - never copy the .db file directly),
 # compresses it with Compress-Archive to a timestamped .zip, verifies the
 # backup's LOGICAL content (SQL-dump hash) against the source, prunes
 # backups older than the retention window, and optionally copies the
 # backup off-host.
 #
-# Usage (from the repo root, or anywhere — paths default from the script):
+# Usage (from the repo root, or anywhere - paths default from the script):
 #   .\scripts\backup_db.ps1
 #   .\scripts\backup_db.ps1 -DbPath C:\AI\threadangle\backend\threadangle.db `
 #       -BackupDir D:\backups\threadangle -OffHostPath \\NAS\backups -KeepDays 14
@@ -16,14 +16,14 @@
 # <repo>\backups\ as threadangle-YYYYMMDD-HHMMSS.db.zip.
 #
 # Prerequisites: the `sqlite3` CLI must be on PATH (it ships with the
-# Python sqlite3 module's DLLs only as a library — install the CLI from
+# Python sqlite3 module's DLLs only as a library - install the CLI from
 # https://sqlite.org/download.html or `winget install SQLite.SQLite`).
 # PowerShell has no built-in SQLite backup API, so the script REFUSES to
 # run without the CLI rather than risk a torn file copy.
 #
 # Exit codes: 0 = backup written + SHA-verified; 1 = refused/failed
 # (missing DB, missing sqlite3 CLI, backup or verification error).
-# An unreachable off-host location only WARNS — the local backup itself
+# An unreachable off-host location only WARNS - the local backup itself
 # already succeeded and is verified.
 #
 # Restore drill (run after every backup change, and before Gate 4):
@@ -74,7 +74,7 @@ try {
     Compress-Archive -LiteralPath $TmpDb -DestinationPath $BackupFile -Force
 
     # --- Verify: LOGICAL content must be identical ------------------------
-    # NOTE: a raw file SHA256 is the WRONG check here — sqlite3 `.backup`
+    # NOTE: a raw file SHA256 is the WRONG check here - sqlite3 `.backup`
     # copies pages, not bytes, so the backup file differs from the source
     # in header bookkeeping only (file change counter, schema cookie),
     # while holding identical schema + rows. Verified 2026-12-02 on
@@ -115,7 +115,7 @@ try {
             Copy-Item -LiteralPath $BackupFile -Destination $OffHostPath -Force
             Write-Host "[backup] off-host copy: $(Join-Path $OffHostPath (Split-Path -Leaf $BackupFile))"
         } catch {
-            Write-Warning "[backup] WARNING: off-host location '$OffHostPath' failed ($_) — local backup is still valid; copy it manually."
+            Write-Warning "[backup] WARNING: off-host location '$OffHostPath' failed ($_) - local backup is still valid; copy it manually."
         }
     }
 

@@ -182,13 +182,20 @@ const TitleUpdater = () => {
   return null;
 };
 
+function MaybeGoogleProvider({ clientId, children }) {
+  // Google sign-in is optional on a local install: with no client ID
+  // configured the app runs without the provider (email sign-up still works).
+  if (!clientId) return <>{children}</>;
+  return <GoogleOAuthProvider clientId={clientId}>{children}</GoogleOAuthProvider>;
+}
+
 function App() {
   const { user } = useAuth();
   const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 
   return (
     <ErrorBoundary>
-    <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
+    <MaybeGoogleProvider clientId={GOOGLE_CLIENT_ID}>
     <DialogProvider>
     <Router>
       <AnnouncementBar />
@@ -234,7 +241,7 @@ function App() {
       <CookieConsent />
     </Router>
     </DialogProvider>
-    </GoogleOAuthProvider>
+    </MaybeGoogleProvider>
     </ErrorBoundary>
   );
 }

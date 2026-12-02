@@ -1,4 +1,4 @@
-# render_remotion_segment.ps1 — render ONE Remotion segment (Phase 4, Gate 2).
+# render_remotion_segment.ps1 - render ONE Remotion segment (Phase 4, Gate 2).
 #
 # The single command that renders a Remotion segment, with the render
 # lockfile + workspace TMPDIR discipline (the laptop equivalent of the
@@ -6,7 +6,7 @@
 #
 #   * ONE render at a time: a lockfile is created before the render
 #     and released in a `finally` after it. A second render that finds
-#     the lockfile REFUSES with the holder named — two concurrent
+#     the lockfile REFUSES with the holder named - two concurrent
 #     renders OOM each other (16 GB RAM, headless Chromium + ffmpeg).
 #     Re-run with -Force ONLY if you are sure no render is running
 #     (a previous render that died holding the lock).
@@ -18,13 +18,13 @@
 #   * Light + chunked, like every render in this project: muted jpeg
 #     frames, concurrency 1.
 #
-# This ships even if Gate 1 rejects Remotion — it documents the
+# This ships even if Gate 1 rejects Remotion - it documents the
 # discipline and is harmless without it (it refuses with a named
 # error when the remotion/ package is absent). It is a discipline
 # wrapper only: the segment contract and templates arrive in Gates
-# 3–4, only if Gate 1 adopts Remotion.
+# 3-4, only if Gate 1 adopts Remotion.
 #
-# Usage (from anywhere — paths default from the script):
+# Usage (from anywhere - paths default from the script):
 #   .\scripts\render_remotion_segment.ps1 -Composition BenchmarkProbe -Out C:\temp\probe.mp4
 #   .\scripts\render_remotion_segment.ps1 -Composition TitleCard -Out C:\temp\title.mp4 -Frames "0-89"
 #   .\scripts\render_remotion_segment.ps1 -Composition TitleCard -Out C:\temp\title.mp4 -ExtraArgs "--overwrite"
@@ -49,7 +49,7 @@ $RemotionDir = Join-Path $RepoRoot "remotion"
 
 # --- Refuse when the Remotion package is absent (harmless without it) -------
 if (-not (Test-Path (Join-Path $RemotionDir "package.json"))) {
-    Write-Error "[remotion-render] ERROR: no Remotion package at $RemotionDir (package.json missing). This script is a discipline wrapper only — install the remotion/ package first (docs/PHASE4_REMOTION_BENCHMARK.md) or skip the render."
+    Write-Error "[remotion-render] ERROR: no Remotion package at $RemotionDir (package.json missing). This script is a discipline wrapper only - install the remotion/ package first (docs/PHASE4_REMOTION_BENCHMARK.md) or skip the render."
     exit 1
 }
 if (-not (Get-Command npx -ErrorAction SilentlyContinue)) {
@@ -69,7 +69,7 @@ if (-not $LockFile) { $LockFile = Join-Path $TempDir ".render_lock" }
 if ((Test-Path -LiteralPath $LockFile) -and -not $Force) {
     $holder = "(unreadable)"
     try { $holder = (Get-Content -LiteralPath $LockFile -Raw).Trim() } catch {}
-    Write-Error "[remotion-render] ERROR: another render holds the lock ($LockFile): $holder. Refusing — two concurrent renders OOM each other. Wait for it to finish, or re-run with -Force ONLY if you are sure no render is running."
+    Write-Error "[remotion-render] ERROR: another render holds the lock ($LockFile): $holder. Refusing - two concurrent renders OOM each other. Wait for it to finish, or re-run with -Force ONLY if you are sure no render is running."
     exit 1
 }
 if ((Test-Path -LiteralPath $LockFile) -and $Force) {

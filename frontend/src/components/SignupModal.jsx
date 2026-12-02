@@ -128,21 +128,25 @@ const SignupModal = ({ isOpen, onClose }) => {
                     </div>
                 ) : (
                     <>
-                        {/* Google OAuth */}
-                        <GoogleAuthButton
-                            label="Continue with Google"
-                            onSuccess={(data) => {
-                                onClose();
-                                navigate(data.is_new_user ? '/dashboard?onboarding=true' : '/dashboard');
-                            }}
-                        />
+                        {/* Google OAuth (only when a client ID is configured) */}
+                        {import.meta.env.VITE_GOOGLE_CLIENT_ID && (
+                          <>
+                            <GoogleAuthButton
+                                label="Continue with Google"
+                                onSuccess={(data) => {
+                                    onClose();
+                                    navigate(data.is_new_user ? '/dashboard?onboarding=true' : '/dashboard');
+                                }}
+                            />
 
-                        {/* Divider */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '16px 0' }}>
-                            <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
-                            <span style={{ color: '#71717A', fontSize: '13px' }}>or sign up with email</span>
-                            <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
-                        </div>
+                            {/* Divider */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '16px 0' }}>
+                                <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
+                                <span style={{ color: '#71717A', fontSize: '13px' }}>or sign up with email</span>
+                                <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
+                            </div>
+                          </>
+                        )}
 
                         {/* Email */}
                         <div style={{ marginBottom: '16px' }}>

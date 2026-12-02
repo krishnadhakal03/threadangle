@@ -65,18 +65,22 @@ export default function Signup() {
 
           {/* Form Card */}
           <div className="bg-[#111113] border border-[#27272A] rounded-2xl p-8 shadow-2xl">
-            {/* Google OAuth */}
-            <GoogleAuthButton
-              label="Continue with Google"
-              onSuccess={() => navigate(postAuthPath)}
-            />
+            {/* Google OAuth (only when a client ID is configured) */}
+            {import.meta.env.VITE_GOOGLE_CLIENT_ID && (
+              <>
+                <GoogleAuthButton
+                  label="Continue with Google"
+                  onSuccess={() => navigate(postAuthPath)}
+                />
 
-            {/* Divider */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '16px 0' }}>
-              <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
-              <span style={{ color: '#71717A', fontSize: '13px' }}>or sign up with email</span>
-              <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
-            </div>
+                {/* Divider */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '16px 0' }}>
+                  <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
+                  <span style={{ color: '#71717A', fontSize: '13px' }}>or sign up with email</span>
+                  <div style={{ flex: 1, height: '1px', background: '#27272A' }} />
+                </div>
+              </>
+            )}
 
             <form onSubmit={handleSubmit} className="space-y-5">
               <div>

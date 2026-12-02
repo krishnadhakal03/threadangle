@@ -12,7 +12,11 @@ import VideoEditor from './VideoEditor';
 import HookPicker from './HookPicker';
 import ShotPlanReview from './ShotPlanReview';
 
-const stripePromise = loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY);
+// Stripe is optional locally: with no publishable key the checkout promise
+// stays null and the payment modal never mounts (backend runs without Stripe).
+const stripePromise = import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY
+  ? loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY)
+  : null;
 
 function StripeCheckoutModal({ clientSecret, onClose }) {
   const [isLoading, setIsLoading] = useState(true);
@@ -25,6 +29,7 @@ function StripeCheckoutModal({ clientSecret, onClose }) {
     (async () => {
       try {
         const stripe = await stripePromise;
+        if (!stripe) return;
         if (destroyed) return;
         const checkout = await stripe.initEmbeddedCheckout({ clientSecret });
         if (destroyed) { checkout.destroy(); return; }
