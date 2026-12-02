@@ -57,7 +57,10 @@ there is "available: False with a reason", never an exception.
    PENDING (laptop-only), lanczos stays the live path. See the
    Gate 6 section below.
 5. **Gate 7 — Kokoro TTS** (conditional): only if it ties/beats Edge
-   TTS in the blind listen and the user picks it blind.
+   TTS in the blind listen and the user picks it blind. DORMANT Dec 2,
+   2026 — the tier code + tests landed on this VM, the comparison is
+   PENDING (laptop-only), Edge TTS stays the live default. See the
+   Gate 7 section below.
 6. **Gate 8 — Wan 2.1 1.3B video** (experimental, last, not
    mandatory): 480p, 5 s clips. Kill condition: one 5 s clip > 10 min
    or unfixable OOM → re-scope to images + upscaling only.
@@ -477,6 +480,202 @@ accepting lanczos; the Gate 9 report decides with the numbers.
 A micro-benchmark miss does not by itself fail the bar — the bar
 is the visual test — but both numbers go in the report.
 
+## Gate 7 — Kokoro TTS (conditional, DORMANT) + comparison and micro-benchmark procedures (LAPTOP-ONLY)
+
+**Status Dec 2, 2026: DORMANT — code + tests landed on this VM,
+decision PENDING, Edge TTS is the live default.** Nothing below was
+measured on this VM (no kokoro, no torch, no model file, and no
+audio was synthesized). Run it verbatim on the laptop and record
+the scores + the numbers in the Gate 9 benchmark report and the
+Phase 3 delivery report.
+
+**The comparison protocol (agreed BEFORE anyone listens — plan
+§4 Gate 7, verbatim):** "Same 300-char BodyTruth script,
+synthesized three ways: Edge TTS (`en-US-GuyNeural`, the current
+default) vs Kokoro `af_heart` vs Kokoro best alternate voice
+(chosen in-gate from the 54 voices, American-accent, energetic
+sports-broadcast delivery — the standing voice rule). Blind phone
+listen: order randomized, labels hidden, the user scores each on
+naturalness 1–5, clarity 1–5, energy/fit 1–5. **Kokoro is adopted
+ONLY if it ties or beats Edge on total AND the user picks it
+blind.** If it loses, the gate ends in "not adopted", Edge stays
+the default, and the report records the scores."
+
+**Recorded deviation from the plan's letter.** The plan says the
+model downloads "only on a win". The download is the
+comparison's INPUT — the blind listen cannot run without the
+model — so the download happens to RUN the comparison; what is
+win-gated is ADOPTION (env flag + registry), not the download.
+Same shape as the Gate 6 deviation, recorded here, not silently.
+
+**Package decision: `kokoro` (torch-based), NOT `kokoro-onnx`.**
+Reason: torch 2.9.1+cu128 is already present for the SDXL/Wan
+tiers and `kokoro==0.9.4` is already pinned in
+`backend/requirements-gpu.txt` (Gate 1) — the ONNX build would add
+a second TTS runtime to install, pin, and keep in sync for a model
+that runs in ~0.5 GB either way, and it would split the voice
+behaviour (ONNX vs torch pipelines can differ) from the comparison
+the user actually listens to. Reconsider only if the laptop
+micro-benchmark shows the torch pipeline missing the < 2×
+real-time bar while ONNX would meet it.
+
+**Dormant-flag design (three keys, all must turn).** The voice
+chain tries Kokoro ONLY when `kokoro_available()` is true, i.e.
+ALL THREE: `KOKORO_ENABLED=1` (env, default `0`) AND the registry
+record `kokoro-82m` has `adopted: true` in
+`backend/models.local.yaml` (currently `false`) AND the model file
+is installed (registry `installed`). Any one missing keeps Edge
+first. With the tier enabled and the model absent, the wrapper
+refuses naming the approved M5 download command — the voice
+chain logs it and falls through to Edge, never a silent
+substitution, never a download.
+
+**The voices (chosen in-gate, from the 54).** `af_heart` — the
+flagship American female voice, the default (`KOKORO_VOICE`).
+`am_adam` — the best alternate: American male, the closest
+register to an energetic sports-broadcast delivery (the standing
+voice rule). `af_bella` — second alternate, downloaded as a spare
+American female voice if `af_heart` misfires on the script.
+Chosen from the published voice list by accent + register, NOT
+by listening — the blind listen is the decider, and the laptop
+run may substitute a different alternate (record it in
+`GATE7_COMPARISON` if it does). Only these three voice files are
+ever downloaded, not all 54 (~0.1 MB each).
+
+**The comparison script (exact — the fixture is also
+`GATE7_COMPARISON` in `backend/utils/local_tts.py`):** 300 chars,
+56 words — do not reword it (rewording breaks comparability
+between the three takes, and between the comparison and the
+Gate 9 micro-benchmark, which uses the same text):
+
+> Can you pass this test? Stand up from a chair ten times in
+> thirty seconds — no hands, never stopping. People in the top
+> fifth lived forty-five percent longer in a study of thirteen
+> thousand adults. Try it now, count each rep, and comment your
+> number below. Start with one a day. No gym, no equipment.
+
+**Prerequisite (do first, record the result):** the M5 file is
+present — `C:\AI\models\kokoro\kokoro-v1_0.pth` (327 MB) — plus
+the three voice files (`C:\AI\models\kokoro\voices\af_heart.pt`,
+`am_adam.pt`, `af_bella.pt`, ~0.1 MB each). Commands:
+
+```powershell
+huggingface-cli download hexgrad/Kokoro-82M kokoro-v1_0.pth --local-dir C:\AI\models\kokoro
+huggingface-cli download hexgrad/Kokoro-82M voices/af_heart.pt --local-dir C:\AI\models\kokoro\voices
+huggingface-cli download hexgrad/Kokoro-82M voices/am_adam.pt --local-dir C:\AI\models\kokoro\voices
+huggingface-cli download hexgrad/Kokoro-82M voices/af_bella.pt --local-dir C:\AI\models\kokoro\voices
+```
+
+Also install espeak-ng on the laptop first (Kokoro uses it for
+the English out-of-distribution fallback). With the model file
+moved aside, `synthesize_kokoro` must refuse naming the M5
+command; then restore the file. **Local-file note (verify on the
+laptop):** `KPipeline` resolves weights/voices through
+huggingface_hub, not from a path passed to the constructor — the
+loader passes `model_filename` when the installed kokoro accepts
+it and logs which path was taken. Confirm whether the pipeline
+picks the weights up from the HF cache or needs `HF_HUB_CACHE`
+pointed at `C:\AI\models`, and record the outcome in the Gate 7
+laptop notes before any adoption decision.
+
+**Comparison procedure (same laptop session):**
+
+1. Save the script verbatim from the module constant (never
+   retype it — a retype breaks comparability), then synthesize
+   the three takes through the module seam (NOT by flipping the
+   live flag early — the flag flips only after a win):
+   ```powershell
+   cd backend
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_tts import COMPARISON_SCRIPT; from pathlib import Path; p=Path(r'generated_videos\bench-kokoro\script.txt'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(COMPARISON_SCRIPT, encoding='utf-8'); print(f'script_chars={len(COMPARISON_SCRIPT)}')"
+   .\venv-gpu\Scripts\python.exe -c "from utils.edge_tts import generate_edge_tts_sync; from pathlib import Path; generate_edge_tts_sync(Path(r'generated_videos\bench-kokoro\script.txt').read_text(encoding='utf-8'), r'generated_videos\bench-kokoro\take-edge.mp3')"
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_tts import synthesize_kokoro; from pathlib import Path; print(synthesize_kokoro(Path(r'generated_videos\bench-kokoro\script.txt').read_text(encoding='utf-8'), r'generated_videos\bench-kokoro\take-kokoro-heart.wav', voice='af_heart'))"
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_tts import synthesize_kokoro; from pathlib import Path; print(synthesize_kokoro(Path(r'generated_videos\bench-kokoro\script.txt').read_text(encoding='utf-8'), r'generated_videos\bench-kokoro\take-kokoro-adam.wav', voice='am_adam'))"
+   ```
+   (The Edge take is an MP3 from the production
+   `generate_edge_tts_sync()`; the Kokoro takes are WAVs from
+   `synthesize_kokoro` — convert the Edge MP3 to WAV with ffmpeg
+   before the listen so all three files play identically, and
+   record the synth time printed for each Kokoro take.)
+2. Blind listen: randomize the order, hide the labels (rename
+   the files to `take-A.wav` / `take-B.wav` / `take-C.wav` and
+   keep the mapping sealed until after scoring), play on the
+   phone. The user scores each take on naturalness 1–5, clarity
+   1–5, energy/fit 1–5. Record the scores + the blind order +
+   the user's pick + phone model + date in `GATE7_COMPARISON`
+   and in the Gate 9 report.
+3. **Decision:** a Kokoro take ties or beats Edge on total AND
+   the user picks it blind → ADOPTED: flip `adopted: true` on
+   `kokoro-82m` in `backend/models.local.yaml`, set
+   `KOKORO_ENABLED=1` and `KOKORO_VOICE=<winning voice>` in the
+   laptop `.env`, and re-render one shot plan end-to-end to
+   confirm the live path uses it (the render log prints
+   `[TTS] Kokoro audio saved`). Otherwise → NOT ADOPTED: Edge
+   stays the default, the flag stays `0`, `adopted` stays
+   `false`, and the delivery report records the scores (which
+   take won, by how much, and the user's pick). No silent
+   adoption, no silent drop.
+
+**Micro-benchmark (Gate 9 input — same session, same script):**
+pass bar (plan §6): **synth time < 2× real-time** (300-char
+script). Nothing was measured on this VM; run it verbatim and
+record the numbers in the Gate 9 report.
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe -c "import time; from utils.local_tts import synthesize_kokoro; from pathlib import Path; t=time.time(); r=synthesize_kokoro(Path(r'generated_videos\bench-kokoro\script.txt').read_text(encoding='utf-8'), r'generated_videos\bench-kokoro\bench.wav', voice='af_heart'); print(f\"synth_s={time.time()-t:.1f} duration_s={r['duration_s']} synth_time_s={r['synth_time_s']}\")"
+```
+
+(Time the `synthesize_kokoro` call — the first run includes the
+pipeline load; run it twice and record BOTH times, using the
+second (warm) run against the < 2× real-time bar. `synth_time_s`
+in the returned dict is the pure synthesis time; the wall time
+around the call includes the load — record both. Also record
+peak RAM: sample the Python process working set every 2 s in a
+second window, or use the Gate 9 `sample_vram.py` harness when
+it lands — Kokoro runs on CPU or ~0.5 GB VRAM, so RAM is the
+number that matters.)
+
+**Kokoro WPM (same session, after the comparison):** run the
+calibration corpus against Kokoro audio so the planner gets a
+second measured constant set:
+
+```powershell
+cd backend
+.\venv-gpu\Scripts\python.exe scripts/calibrate_tts.py --provider kokoro --kokoro-voice af_heart
+```
+
+This rewrites ONLY the `BEGIN/END KOKORO GENERATED CONSTANTS`
+block in `backend/utils/tts_calibration.py` (the Edge constants
+are never touched by a Kokoro run). Verify the rewrite with
+`git diff backend/utils/tts_calibration.py` — only the Kokoro
+block changes, `KOKORO_MEASURED` becomes `True`, and the
+provenance names the date, voice, and kokoro version. The Edge
+constants are NOT touched here — Edge calibration is the L3
+prerequisite, separate.
+
+**Cache note (Gate 7 fix, verified in code).** The free-TTS cache
+was write-only (files built, never read). `voice_gen.py` now
+reads it before every synthesis, keyed by text hash + provider +
+voice. The old shared `voice_free_<hash>.wav` served EVERY free
+provider; each provider now has its own file
+(`voice_kokoro_<voice>_`, `voice_edge_tts_<voice>_`,
+`voice_gtts_`, `voice_pyttsx3_`, plus the existing
+`elevenlabs_<voice>_` scheme). Old orphaned `voice_free_` files
+are inert (never read). A cache hit returns the file without
+re-synthesizing — the laptop run can prove it by calling
+`generate_voice` twice with the same text and confirming the
+second call makes zero synthesis calls (the tests prove this
+with mocks; the live proof is the log line `[TTS] Kokoro cache
+hit` / `[TTS] Edge TTS cache hit`).
+
+**If the pass bar fails:** record the numbers (synth time,
+audio duration, real-time factor, peak RAM) — a miss does not
+silently widen the bar. A micro-benchmark miss does not by
+itself fail the comparison (the comparison is the listening
+test), but both numbers go in the report, and the package
+decision (`kokoro` vs `kokoro-onnx`) is revisited only on a
+measured miss, never on speculation.
+
 ## Unverified (laptop-only)
 
 - Gate 0 smoke test (S1–S6) is UNVERIFIED — the torch pin
@@ -496,3 +695,10 @@ is the visual test — but both numbers go in the report.
   enhancer, and every real file produced here is a PIL fixture
   upscaled by ffmpeg lanczos. First real proof is the procedure
   in the Gate 6 section above.
+- Gate 7 Kokoro: DORMANT, comparison PENDING (laptop-only blind
+  listen — the user scores the three takes on his phone). No real
+  Kokoro audio was synthesized here — kokoro/torch are not
+  installed and the M5 file is absent; every synthesis in the
+  tests uses an injected fake pipeline, and every wav produced
+  here is a silent fixture. First real proof is the procedure
+  in the Gate 7 section above.
