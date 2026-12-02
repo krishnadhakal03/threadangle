@@ -41,7 +41,6 @@ from routes.analytics import router as analytics_router
 from routes.ab_testing import router as ab_testing_router
 
 import asyncio
-from sqlalchemy import text
 
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -139,50 +138,26 @@ async def health():
 
 @app.on_event("startup")
 async def run_migrations():
-    """Add new columns to existing DB without dropping data."""
-    async with engine.begin() as conn:
-        for sql in [
-            "ALTER TABLE generations ADD COLUMN status TEXT DEFAULT 'success'",
-            "ALTER TABLE generations ADD COLUMN error_message TEXT",
-            "ALTER TABLE generations ADD COLUMN video_run_id TEXT",
-            "ALTER TABLE generations ADD COLUMN video_file TEXT",
-            "ALTER TABLE generations ADD COLUMN video_duration_seconds INTEGER",
-            "ALTER TABLE generations ADD COLUMN video_thumbnail TEXT",
-            "ALTER TABLE generations ADD COLUMN video_scenes_json TEXT",
-            "ALTER TABLE generations ADD COLUMN video_plan_json TEXT",
-            "ALTER TABLE generations ADD COLUMN video_platform_meta_json TEXT",
-            "ALTER TABLE generations ADD COLUMN seo_title TEXT",
-            "ALTER TABLE generations ADD COLUMN seo_description TEXT",
-            "ALTER TABLE generations ADD COLUMN seo_tags TEXT",
-            "ALTER TABLE generations ADD COLUMN seo_hashtags TEXT",
-            "ALTER TABLE generations ADD COLUMN thumbnail_text TEXT",
-            "ALTER TABLE generations ADD COLUMN runway_credits_used REAL DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN elevenlabs_credits_used INTEGER DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN total_cost_usd REAL DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN youtube_views INTEGER DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN youtube_retention REAL DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN youtube_ctr REAL DEFAULT 0",
-            "ALTER TABLE generations ADD COLUMN batch_id TEXT",
-            "ALTER TABLE generations ADD COLUMN topic TEXT",
-        ]:
-            try:
-                await conn.execute(text(sql))
-            except Exception:
-                pass  # Column already exists
+    """Apply versioned SQL migrations BEFORE create_all (Phase 1, Gate 3).
+
+    Delegates to backend/migrations/runner.py, which applies the ordered
+    NNNN_*.sql files from backend/migrations/ and records the applied
+    version in PRAGMA user_version. The runner only ADDs columns that are
+    genuinely missing (checked via PRAGMA table_info); re-running is a
+    no-op. A migration error raises here and FAILS THE BOOT loudly — the
+    app never starts on a half-migrated DB. This replaces the old inline
+    list of 22 bare ALTERs (plus the 2 users ALTERs in startup()), which
+    silently swallowed every error and had no version tracking.
+    """
+    from database import DATABASE_URL
+    from migrations.runner import run_migrations_for_url
+
+    run_migrations_for_url(DATABASE_URL)
 
 @app.on_event("startup")
 async def startup():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-
-    # SQLite migration: add columns to existing tables if not present
-    from sqlalchemy import text
-    async with engine.begin() as conn:
-        for column_def in ("google_id TEXT", "name TEXT"):
-            try:
-                await conn.execute(text(f"ALTER TABLE users ADD COLUMN {column_def}"))
-            except Exception:
-                pass  # Column already exists
 
     # Recovery: mark any orphaned 'processing' video rows as 'failed'.
     # These happen when the server restarts while a background generation task is running.
