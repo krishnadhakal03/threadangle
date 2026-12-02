@@ -1,0 +1,521 @@
+"""Gate 3 — migration runner tests (Phase 1, task 1.3; acceptance A8).
+
+Covers backend/migrations/runner.py + 0001_baseline.sql:
+  * 0001 applies to a copy of the Phase 0 baseline snapshot (schema still
+    exactly matches models.py, user_version becomes 1);
+  * 0001 builds a fresh empty DB whose schema matches models.py;
+  * an old-schema copy (columns dropped) gains exactly the missing columns;
+  * re-running the runner is a no-op;
+  * a failing migration rolls back, leaves user_version untouched, and
+    raises MigrationError instead of silently continuing;
+  * the app boot applies the migration and serves /api/health, and a bad
+    migration fails the boot loudly.
+
+All tests use scratch DBs only. The live backend/threadangle.db is never
+touched: the snapshot test copies the Phase 0 backup file, and the boot
+test points DATABASE_URL at a scratch copy.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+# Gate 2: auth.py / utils/encryption.py fail fast at import when JWT_SECRET /
+# ENCRYPTION_KEY are unset, so tests that import app modules set dummies.
+# (Freshly generated test-only values; never real secrets.)
+os.environ.setdefault("JWT_SECRET", "test-secret")
+os.environ.setdefault(
+    "ENCRYPTION_KEY", "vCFWJC-V0zOgUtPquz3O33TOzSmZB7A-V4I5qHWEM8o="
+)
+
+from migrations.runner import (  # noqa: E402
+    MigrationError,
+    run_migrations,
+    run_migrations_for_url,
+)
+
+SNAPSHOT = (
+    Path.home()
+    / "workspace"
+    / "threadangle-plan"
+    / "phase1-backups"
+    / "threadangle.db.baseline-20261201"
+)
+MIGRATIONS_DIR = BACKEND_DIR / "migrations"
+
+# Columns dropped for the old-schema test: a spread across tables,
+# including one indexed column (generations.batch_id) to prove the
+# runner re-creates its index too.
+DROPPED_COLUMNS = [
+    ("generations", "topic"),
+    ("generations", "batch_id"),
+    ("generations", "video_thumbnail"),
+    ("users", "google_id"),
+    ("users", "custom_limit"),
+    ("batch_jobs", "niche"),
+]
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+
+def _model_columns() -> dict[str, dict[str, str]]:
+    """{table: {column: sql_type}} parsed from models.py (AST, like Gate 0)."""
+    tree = ast.parse((BACKEND_DIR / "models.py").read_text())
+    expected: dict[str, dict[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            tablename, cols = None, {}
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                ):
+                    name = stmt.targets[0].id
+                    value = stmt.value
+                    if name == "__tablename__" and isinstance(value, ast.Constant):
+                        tablename = value.value
+                    elif (
+                        isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name)
+                        and value.func.id == "Column"
+                    ):
+                        cols[name] = ast.unparse(value.args[0]) if value.args else "?"
+            if tablename:
+                expected[tablename] = cols
+    return expected
+
+
+def _db_columns(db_path: Path) -> dict[str, dict[str, tuple[str, int, int]]]:
+    """{table: {column: (type, notnull, pk)}} from PRAGMA table_info."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        out = {}
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        for table in sorted(tables):
+            out[table] = {
+                r[1]: (r[2], r[3], r[5])
+                for r in conn.execute(f"PRAGMA table_info({table})")
+            }
+        return out
+    finally:
+        conn.close()
+
+
+def _db_indexes(db_path: Path) -> set[tuple[str, str]]:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return {
+            (r[0], r[1])
+            for r in conn.execute(
+                "SELECT name, tbl_name FROM sqlite_master "
+                "WHERE type='index' AND sql IS NOT NULL"
+            )
+        }
+    finally:
+        conn.close()
+
+
+def _user_version(db_path: Path) -> int:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _dump_hash(db_path: Path) -> str:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        h = hashlib.sha256()
+        for line in conn.iterdump():
+            h.update(line.encode("utf-8"))
+            h.update(b"\n")
+        return h.hexdigest()
+    finally:
+        conn.close()
+
+
+def _seeded_db(db_path: Path) -> dict:
+    """Build a DB with create_all + a few rows touching the newest columns."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import models
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    models.Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    with Session() as session:
+        user = models.User(email="gate3@example.com", password_hash="x", plan="free")
+        session.add(user)
+        session.flush()
+        session.add(
+            models.Generation(
+                user_id=user.id,
+                input_type="text",
+                input_content="chair stand test",
+                topic="chair stand test",
+                batch_id="batch-1",
+                video_thumbnail="run1/thumb.jpg",
+                status="success",
+            )
+        )
+        session.add(
+            models.BatchJob(
+                id="job-1",
+                user_id=user.id,
+                total_videos=2,
+                status="queued",
+                niche="fitness",
+                topics_json='["a", "b"]',
+            )
+        )
+        session.commit()
+        user_id = user.id
+    engine.dispose()
+    return {"user_id": user_id}
+
+
+def _drop_columns(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        # SQLite refuses DROP COLUMN on an indexed column.
+        conn.execute("DROP INDEX IF EXISTS ix_generations_batch_id")
+        for table, column in DROPPED_COLUMNS:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _snapshot_copy(tmp_path: Path) -> Path:
+    if not SNAPSHOT.exists():
+        pytest.skip(f"baseline snapshot not present on this machine: {SNAPSHOT}")
+    dest = tmp_path / "snapshot-copy.db"
+    shutil.copyfile(SNAPSHOT, dest)
+    return dest
+
+
+def _boot_env(db_path: Path) -> dict:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"http_proxy", "https_proxy", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"}
+    }
+    env["JWT_SECRET"] = "test-dummy-secret-for-local-only"
+    env["ENCRYPTION_KEY"] = "vCFWJC-V0zOgUtPquz3O33TOzSmZB7A-V4I5qHWEM8o="
+    env["STRIPE_SECRET_KEY"] = ""
+    env["STRIPE_WEBHOOK_SECRET"] = ""
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
+    env["ENVIRONMENT"] = "testing"
+    return env
+
+
+# ── 0001 on the snapshot / fresh DB / old schema ─────────────────────────────
+
+def test_0001_applies_to_snapshot_copy(tmp_path):
+    db_path = _snapshot_copy(tmp_path)
+    assert _user_version(db_path) == 0
+    before = _dump_hash(db_path)
+
+    report = run_migrations(db_path)
+
+    assert report["previous_version"] == 0
+    assert report["current_version"] == 1
+    assert report["applied"] == ["0001_baseline.sql"]
+    assert _user_version(db_path) == 1
+    # Schema still exactly matches models.py (names + types).
+    model = _model_columns()
+    actual = _db_columns(db_path)
+    assert sorted(actual) == sorted(model)
+    for table, cols in model.items():
+        assert sorted(actual[table]) == sorted(cols), table
+    # No rows were touched and the schema+data dump is byte-identical:
+    # the ONLY change is the user_version stamp (not part of the dump).
+    assert _dump_hash(db_path) == before
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        for table in model:
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_0001_builds_fresh_db_matching_models(tmp_path):
+    db_path = tmp_path / "fresh.db"
+    report = run_migrations(db_path)
+    assert report["current_version"] == 1
+    assert report["applied"] == ["0001_baseline.sql"]
+    model = _model_columns()
+    actual = _db_columns(db_path)
+    assert sorted(actual) == sorted(model)
+    for table, cols in model.items():
+        assert sorted(actual[table]) == sorted(cols), table
+    assert len(_db_indexes(db_path)) == 18
+
+
+def test_old_schema_gains_exactly_missing_columns(tmp_path):
+    db_path = tmp_path / "old.db"
+    seed = _seeded_db(db_path)
+    assert _user_version(db_path) == 0
+    _drop_columns(db_path)
+    before = _db_columns(db_path)
+    for table, column in DROPPED_COLUMNS:
+        assert column not in before[table]
+
+    report = run_migrations(db_path)
+
+    assert report["current_version"] == 1
+    added = sorted(
+        line.split("added column ", 1)[1]
+        for line in report["actions"]
+        if "added column" in line
+    )
+    assert added == sorted(f"{t}.{c}" for t, c in DROPPED_COLUMNS), report["actions"]
+    # Schema now matches models.py exactly (names + types + nullability),
+    # and the dropped index is back.
+    model = _model_columns()
+    actual = _db_columns(db_path)
+    for table, cols in model.items():
+        assert sorted(actual[table]) == sorted(cols), table
+    assert ("ix_generations_batch_id", "generations") in _db_indexes(db_path)
+    # Pre-existing rows survived. NOTE: the values that lived in the
+    # DROPPED columns are NULL by construction — DROP COLUMN destroys a
+    # column's data, and no migration can resurrect it. That is a property
+    # of this test's setup, not of the runner: a real old-schema DB never
+    # had those columns, so there is nothing to lose. What the runner must
+    # preserve — the rows themselves and every value in the columns that
+    # were never dropped — is asserted below.
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT input_content, status, topic, batch_id, video_thumbnail "
+            "FROM generations"
+        ).fetchone()
+        assert row == ("chair stand test", "success", None, None, None)
+        assert conn.execute(
+            "SELECT status, total_videos, topics_json, niche FROM batch_jobs "
+            "WHERE id='job-1'"
+        ).fetchone() == ("queued", 2, '["a", "b"]', None)
+        assert conn.execute(
+            "SELECT email FROM users WHERE id=?", (seed["user_id"],)
+        ).fetchone()[0] == "gate3@example.com"
+    finally:
+        conn.close()
+
+
+def test_rerun_is_noop(tmp_path):
+    db_path = tmp_path / "twice.db"
+    _seeded_db(db_path)
+    first = run_migrations(db_path)
+    assert first["applied"] == ["0001_baseline.sql"]
+    dump_after_first = _dump_hash(db_path)
+
+    second = run_migrations(db_path)
+
+    assert second["applied"] == []
+    assert second["previous_version"] == 1
+    assert second["current_version"] == 1
+    assert _dump_hash(db_path) == dump_after_first
+    assert _user_version(db_path) == 1
+
+
+def test_no_such_column_after_migration(tmp_path):
+    """Real ORM queries against a migrated copy: zero 'no such column'."""
+    db_path = tmp_path / "orm.db"
+    _seeded_db(db_path)
+    _drop_columns(db_path)
+    run_migrations(db_path)
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import models
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    Session = sessionmaker(bind=engine)
+    with Session() as session:
+        # Look the row up by a column that was never dropped: the values
+        # in the dropped-then-re-added columns are NULL by construction
+        # (DROP COLUMN destroys data — see test_old_schema_...), but the
+        # columns themselves must be readable and writable with no
+        # "no such column" error.
+        gen = (
+            session.query(models.Generation)
+            .filter_by(input_content="chair stand test")
+            .one()
+        )
+        assert gen.topic is None
+        assert gen.batch_id is None
+        assert gen.video_thumbnail is None
+        user = session.query(models.User).filter_by(email="gate3@example.com").one()
+        assert user.google_id is None
+        assert user.custom_limit is None
+        job = session.query(models.BatchJob).filter_by(id="job-1").one()
+        assert job.niche is None
+        # Write through the newest columns too.
+        gen.topic = "chair stand test"
+        gen.batch_id = "batch-1"
+        gen.video_thumbnail = "run1/thumb.jpg"
+        gen.seo_title = "seo"
+        user.custom_limit = 5
+        session.commit()
+    engine.dispose()
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        assert conn.execute(
+            "SELECT topic, batch_id, video_thumbnail, seo_title FROM generations"
+        ).fetchone() == (
+            "chair stand test",
+            "batch-1",
+            "run1/thumb.jpg",
+            "seo",
+        )
+        assert conn.execute(
+            "SELECT custom_limit FROM users"
+        ).fetchone()[0] == 5
+    finally:
+        conn.close()
+
+
+# ── failure modes ────────────────────────────────────────────────────────────
+
+def test_failing_migration_rolls_back_and_raises(tmp_path):
+    mig_dir = tmp_path / "migrations"
+    mig_dir.mkdir()
+    (mig_dir / "0001_ok.sql").write_text(
+        "CREATE TABLE t1 (id INTEGER);\n", encoding="utf-8"
+    )
+    (mig_dir / "0002_bad.sql").write_text(
+        "CREATE TABLE t2_should_not_exist (id INTEGER);\n"
+        "ALTER TABLE nope_nonexistent ADD COLUMN c TEXT;\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "bad.db"
+    _seeded_db(db_path)
+
+    with pytest.raises(MigrationError):
+        run_migrations(db_path, mig_dir)
+
+    # 0001 applied, 0002 rolled back entirely (its good statement too),
+    # user_version left at 1 — never a half-migrated DB.
+    assert _user_version(db_path) == 1
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "t1" in names
+        assert "t2_should_not_exist" not in names
+    finally:
+        conn.close()
+    # Re-running fails again at 0002 instead of silently continuing.
+    with pytest.raises(MigrationError):
+        run_migrations(db_path, mig_dir)
+    assert _user_version(db_path) == 1
+
+
+def test_first_migration_failing_leaves_version_zero(tmp_path):
+    mig_dir = tmp_path / "migrations"
+    mig_dir.mkdir()
+    (mig_dir / "0001_bad.sql").write_text(
+        "CREATE TABLE x (id INTEGER PRIMARY KEY, y TEXT NOT NULL);\n"
+        "THIS IS NOT SQL;\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "bad1.db"
+    with pytest.raises(MigrationError):
+        run_migrations(db_path, mig_dir)
+    assert _user_version(db_path) == 0
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='x'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_bad_migration_filename_rejected(tmp_path):
+    mig_dir = tmp_path / "migrations"
+    mig_dir.mkdir()
+    (mig_dir / "no_number.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    with pytest.raises(MigrationError, match="NNNN_name.sql"):
+        run_migrations(tmp_path / "x.db", mig_dir)
+
+
+def test_non_sqlite_url_rejected():
+    with pytest.raises(MigrationError, match="SQLite"):
+        run_migrations_for_url("postgresql://user@host/db")
+    with pytest.raises(MigrationError, match="in-memory"):
+        run_migrations_for_url("sqlite+aiosqlite:///:memory:")
+
+
+# ── app boot ─────────────────────────────────────────────────────────────────
+
+def test_boot_applies_migration_and_serves_health(tmp_path):
+    db_path = _snapshot_copy(tmp_path)
+    code = (
+        "from fastapi.testclient import TestClient\n"
+        "from main import app\n"
+        "with TestClient(app, raise_server_exceptions=False) as client:\n"
+        "    r = client.get('/api/health')\n"
+        "    print('HEALTH', r.status_code, r.json())\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(BACKEND_DIR),
+        env=_boot_env(db_path),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "HEALTH 200 {'status': 'ok'}" in result.stdout
+    assert "migration 0001_baseline.sql applied" in result.stderr
+    assert _user_version(db_path) == 1
+    assert sorted(_db_columns(db_path)) == sorted(_model_columns())
+
+
+def test_boot_fails_loudly_on_bad_migration(tmp_path, monkeypatch):
+    """main.run_migrations() must propagate MigrationError, not swallow it."""
+    import database
+    import migrations.runner as runner_mod
+    from main import run_migrations as app_run_migrations
+
+    mig_dir = tmp_path / "migrations"
+    mig_dir.mkdir()
+    (mig_dir / "0001_bad.sql").write_text(
+        "ALTER TABLE nope_nonexistent ADD COLUMN c TEXT;\n", encoding="utf-8"
+    )
+    db_path = tmp_path / "boot-bad.db"
+    monkeypatch.setattr(database, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setattr(runner_mod, "DEFAULT_MIGRATIONS_DIR", mig_dir)
+
+    import asyncio
+
+    with pytest.raises(MigrationError):
+        asyncio.run(app_run_migrations())
+    # Nothing was applied and the (freshly created) file is still version 0.
+    assert _user_version(db_path) == 0
