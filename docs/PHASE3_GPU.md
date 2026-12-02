@@ -62,8 +62,12 @@ there is "available: False with a reason", never an exception.
    PENDING (laptop-only), Edge TTS stays the live default. See the
    Gate 7 section below.
 6. **Gate 8 — Wan 2.1 1.3B video** (experimental, last, not
-   mandatory): 480p, 5 s clips. Kill condition: one 5 s clip > 10 min
-   or unfixable OOM → re-scope to images + upscaling only.
+   mandatory): 480p, 5 s clips. DORMANT Dec 2, 2026 — the tier
+   code + tests landed on this VM, the micro-benchmark is
+   PENDING (laptop-only), the tier is not adopted. Kill
+   condition: one 5 s clip > 10 min or unfixable OOM → re-scope
+   to images + upscaling only. See the §Wan-decision section
+   above and the Gate 8 section below.
 
 Router order once all tiers land: stock → local-image → local-video
 → motion-plate → cloud-hero. (Gate 1 changes no routing.)
@@ -816,6 +820,172 @@ test), but both numbers go in the report, and the package
 decision (`kokoro` vs `kokoro-onnx`) is revisited only on a
 measured miss, never on speculation.
 
+## Gate 8 — Wan 2.1 1.3B video (experimental, DORMANT) + micro-benchmark procedure (LAPTOP-ONLY)
+
+**Status Dec 2, 2026: DORMANT — code + tests landed on this VM,
+decision PENDING, the tier is not adopted.** Nothing below was
+measured on this VM (no CUDA, no diffusers/torch, no model
+file, and Wan cannot generate clips here). Run it verbatim on
+the laptop and record the numbers + the kill-condition evidence
+in the Gate 9 benchmark report and the Phase 3 delivery report.
+
+**The kill condition (agreed BEFORE the runs — plan §4 Gate 8 /
+§6.5, verbatim):** one 5s clip > 10 min OR any OOM that
+offload/tiling cannot fix → **RE-SCOPE**: Wan drops out of
+Phase 3, the Asset Router loses the `local-video` tier (code
+kept, tier disabled in the registry), Phase 3 = images +
+upscaling only, and the engine still works (stock + local images
++ motion plates cover most beats). The delivery report records
+the kill-condition evidence (times, VRAM, OOM logs). A re-scope
+is a decision, not a failure.
+
+**Dormant-flag design (two keys, both must turn — the Gate 6/7
+pattern).** The router attempts local-video ONLY when
+`local_video.tier_enabled()` is true, i.e. BOTH `WAN_ENABLED=1`
+(env, default `0`) AND the registry record `wan-2.1-t2v-1.3b`
+has `adopted: true` in `backend/models.local.yaml` (currently
+`false`). Either one alone keeps the tier dormant. The kill
+condition is also enforced in code: `local_video.evaluate_kill_condition()`
+disables the tier in-process (logged) when a generation exceeds
+10 min or raises an unfixable OOM, and the router then routes
+the scene to the next tier. The kill result is recorded as the
+`GATE8_KILL_CONDITION` fixture in `backend/utils/local_video.py`
+(decision `PENDING`); the laptop run fills it in.
+
+**Recorded deviations from the plan's letter.**
+
+1. **Video upscale.** The plan's Gate 8 table says the 480p clip
+   goes to 1080×1920 "via ffmpeg lanczos (+ Real-ESRGAN if Gate 6
+   adopted)". The Gate 6 seam (`local_upscale.upscale_plate`) is
+   an IMAGE-plate seam — it takes one PIL image. Per-frame
+   Real-ESRGAN on a 5 s × 16 fps clip would mean running the
+   tiled model on ~80 frames; at the Gate 6 bar of < 30 s/image
+   that is up to ~40 min per clip, which would itself trip the
+   kill condition. So the video path upscales with ffmpeg lanczos
+   unconditionally (`local_video.upscale_clip_lanczos`, the video
+   analogue of `upscale_plate_lanczos` — same lanczos filter,
+   same 1080×1920 target), and the Gate 6 adoption flag does not
+   change video upscaling. If a per-frame video upscaler is ever
+   wanted, it is a new gate, not a flag flip.
+2. **"5s, 16fps, 33 frames" is self-inconsistent.** 33 frames at
+   16 fps is 2.06 s of video, not 5 s. 5 s is the SCENE-length
+   cap (a Wan clip covers the first ~2 s of a ≤ 5 s scene; the
+   assembler holds it to scene length), not the clip length.
+   `validate_clip` defaults to the frames-derived length
+   (33/16 ≈ 2.06 s); callers validating a fixture of a different
+   length pass `duration_s` explicitly. The micro-benchmark
+   below still measures "one 5 s clip" in the plan's sense — one
+   generation for a ≤ 5 s scene — and records the actual clip
+   duration from ffprobe.
+
+**The micro-benchmark prompt + seed (exact — the fixture is also
+`BENCH_PROMPT` / `BENCH_SEED` in `backend/utils/local_video.py`):**
+
+> an older adult standing up from a chair in a bright living
+> room, natural light, photorealistic, full body, smooth motion
+
+Seed `20261202`, `scene_idx=0`, `run_id='bench-wan'`. Expected
+output: `backend\generated_videos\bench-wan\wan_0_20261202.mp4`
+(832×480 MP4, 33 frames at 16 fps).
+
+**Prerequisite (do first, record the result):** the M6 model is
+present — `C:\AI\models\wan\Wan2.1-T2V-1.3B-Diffusers`
+(~17.6 GB repo total: DiT 5.68 GB + T5-XXL ~11 GB + VAE).
+Command:
+
+```powershell
+huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --local-dir C:\AI\models\wan\Wan2.1-T2V-1.3B-Diffusers
+```
+
+Allowlisted files only, never an unlisted snapshot. The fp8 T5
+variant is UNVERIFIED — do NOT base any download decision on it;
+the ~17.6 GB official total is the number the approver works
+from. With the model directory moved aside, `generate_video`
+must refuse naming the approved download command above; then
+restore the directory. (Same shape as the Gate 6/7 prerequisite
+checks.)
+
+**Micro-benchmark procedure (same laptop session):**
+
+1. Generate + time (GPU venv, repo root `backend/`, PowerShell —
+   through the module seam, NOT by flipping the live flag early;
+   the flag flips only after a pass):
+   ```powershell
+   cd backend
+   .\venv-gpu\Scripts\python.exe -c "import time; from utils.local_video import generate_video; t=time.time(); p=generate_video('an older adult standing up from a chair in a bright living room, natural light, photorealistic, full body, smooth motion', scene_idx=0, seed=20261202, run_id='bench-wan'); print(f'gen_s={time.time()-t:.1f} path={p}')"
+   ```
+   Run it twice, record BOTH times, use the second (warm) run
+   against the ≤ 10 min bar (the first includes the pipeline
+   load). Record the log lines too: whether the VAE fp16 cast
+   succeeded and that CPU offload was enabled.
+2. VRAM: sample `nvidia-smi --query-gpu=memory.used
+   --format=csv,noheader` every 2 s in a second window during the
+   run (or the Gate 9 `sample_vram.py` harness); record the peak.
+   Wan runs alone (nothing else resident) — it is the documented
+   exception to the 7168 MB cap (plan §5). Also record the actual
+   clip duration from ffprobe (expect ~2.06 s for 33 frames at
+   16 fps — see the deviation above, not a failure).
+3. Validate the clip through the module seam:
+   ```powershell
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_video import validate_clip; print(validate_clip(r'generated_videos\bench-wan\wan_0_20261202.mp4'))"
+   ```
+   It must pass (832×480, frames present, duration within
+   ±0.5 s of 33/16 s).
+4. Upscale check (same session): upscale the clip to 1080×1920
+   through the render seam and ffprobe it:
+   ```powershell
+   .\venv-gpu\Scripts\python.exe -c "from utils.local_video import upscale_clip_lanczos; from pathlib import Path; print(upscale_clip_lanczos(Path(r'generated_videos\bench-wan\wan_0_20261202.mp4'), Path(r'generated_videos\bench-wan\wan_0_upscaled.mp4')))"
+   ```
+   The output must be 1080×1920 with frames.
+
+**Decision (record the numbers, then decide — the decision table
+in plan §6.5):**
+
+- Warm generation ≤ 10 min AND no unfixable OOM → **ADOPTED**:
+  flip `adopted: true` on `wan-2.1-t2v-1.3b` in
+  `backend/models.local.yaml`, set `WAN_ENABLED=1` in the laptop
+  `.env`, re-render one shot plan end-to-end with a ≤ 5 s
+  local-video scene, confirm the log prints
+  `[LOCAL_VIDEO] ... -> ...` and the output is 1080×1920 with
+  audio. Fill in `GATE8_KILL_CONDITION` (`decision: ADOPTED`,
+  `path_tried: diffusers`, gen seconds, peak VRAM, date).
+- Warm generation > 10 min OR an unfixable OOM → **DO NOT adopt
+  on the diffusers path.** Try the fallbacks IN ORDER, each with
+  the same prompt + seed + ≤ 10 min bar, recording the numbers
+  per path: (b) native Wan code (`generate.py --task t2v-1.3B
+  --size 832*480`), then (c) ComfyUI API worker. If (b) passes,
+  the wrapper is re-pointed at it (the seam stays the same) and
+  the note is updated; if (c) passes, likewise. If all three
+  fail the bar → **RE-SCOPE**: Wan drops out of Phase 3, the
+  registry record stays `adopted: false`, Phase 3 = images +
+  upscaling only. Fill in `GATE8_KILL_CONDITION`
+  (`decision: RE-SCOPED`, each path tried with its numbers, OOM
+  logs). A re-scope is a decision, not a failure.
+
+**Also verify through the real code paths (same laptop session,
+only after adoption):**
+
+1. Route a live (non-dry-run) plan with a stock-miss,
+   image-miss scene of ≤ 5 s and confirm the scene routes to
+   `local-video` with `asset_status` `matched`, `asset_ref` the
+   MP4 path, and a `job_events` row (`stage=asset-router`,
+   `status=local-video`) naming the seed.
+2. Render a shot plan containing that scene end-to-end and
+   confirm the plan is `done`, the output is 1080×1920 with
+   audio, and a second `job_events` row records the clip at
+   render time.
+3. Confirm the duration cap live: a > 5 s scene is never routed
+   to local-video (it stays stock / motion-plate).
+4. Confirm the kill path live (only if the benchmark was close):
+   with the tier adopted, a forced slow generation disables the
+   tier in-process and the next scene routes to the motion-plate
+   with the kill named in its reason.
+
+**If the pass bar fails:** record the numbers (gen time, peak
+VRAM, load vs denoise split, OOM log) — a miss does not silently
+widen the bar. The bar is ≤ 10 min or re-scope; there is no
+"11 minutes is close enough".
+
 ## Unverified (laptop-only)
 
 - Gate 0 smoke test (S1–S6) is UNVERIFIED — the torch pin
@@ -842,3 +1012,11 @@ measured miss, never on speculation.
   tests uses an injected fake pipeline, and every wav produced
   here is a silent fixture. First real proof is the procedure
   in the Gate 7 section above.
+- Gate 8 Wan: DORMANT, micro-benchmark PENDING (laptop-only —
+  one 5 s clip, 832×480, 16 fps, 33 frames; pass bar ≤ 10 min,
+  no unfixable OOM). No real Wan clip was generated here —
+  diffusers/torch are not installed and the M6 model is absent;
+  every generation in the tests uses an injected fake pipeline,
+  and every real MP4 produced here is an ffmpeg fixture (testsrc
+  / PNG-sequence encode). First real proof is the procedure in
+  the Gate 8 section below.
