@@ -72,7 +72,7 @@ import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy import select
@@ -127,6 +127,7 @@ from utils.story_analyzer import (
     planned_cost_usd as story_planned_cost_usd,
 )
 from utils.tts_calibration import get_calibration
+from utils.shot_plan_render import run_shot_plan_render
 from utils.visual_director import build_shot_plan
 from utils.evidence_director import direct_evidence
 
@@ -1147,9 +1148,10 @@ async def create_plan(
 # slot-before-TTS rule — no TTS or stock spend has happened by then).
 # Gate 4 creates the durable job (BatchJob + Generation, plan
 # mirrored into the Generation's legacy JSON columns, plan status
-# "rendering"); the shot-plan-aware worker that ASSEMBLES the video
-# from these scenes is Gate 6 — no background render task is started
-# here, so no render slot is acquired or held.
+# "rendering"); Gate 6 wires the shot-plan-aware worker
+# (utils/shot_plan_render.py) that ASSEMBLES the video from these
+# scenes — it runs as a FastAPI BackgroundTasks task after this
+# endpoint returns, so no render slot is acquired or held here.
 
 ASSET_SOURCES = ("stock", "motion-plate", "runway")
 # asset_status values that BLOCK plan-level approval.
@@ -1717,6 +1719,7 @@ async def approve_shot_plan(
 @router.post("/shot-plan/{plan_id}/render")
 async def render_shot_plan(
     plan_id: str,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_full_access_user),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -1733,6 +1736,15 @@ async def render_shot_plan(
     not a parallel worker; the approved plan is mirrored into the new
     Generation's legacy ``video_plan_json`` / ``video_scenes_json``
     for backward compatibility, and the plan moves to "rendering".
+
+    Gate 6: the shot-plan-aware worker (``utils.shot_plan_render``)
+    starts here as a background task. It re-checks approval at the
+    worker level, acquires the render slot BEFORE any TTS, assembles
+    the video from the APPROVED ShotScene rows, and marks the plan
+    ``done`` / ``failed`` with the Generation's ``video_file`` /
+    ``error_message``. The old batch worker (``_generate_one``) is
+    never started on a shot-plan batch — it would re-plan from the
+    topic instead of rendering the approved scenes.
     """
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(
@@ -1836,6 +1848,11 @@ async def render_shot_plan(
         detail=f"shot plan {plan.id} queued for render (batch {batch.id})",
     )
     await db.commit()
+    # Gate 6: start the shot-plan-aware worker. It runs after this
+    # response is sent (FastAPI BackgroundTasks); it re-checks
+    # approval, acquires the render slot before any TTS, and assembles
+    # the video from the APPROVED ShotScene rows.
+    background_tasks.add_task(run_shot_plan_render, plan.id, current_user.id)
     return {
         "shot_plan_id": plan.id,
         "batch_id": batch.id,
