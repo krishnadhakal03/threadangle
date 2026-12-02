@@ -1140,7 +1140,13 @@ def test_worker_renders_local_video_scene(scratch_db, tmp_path):
 
 def test_worker_fails_visibly_when_local_video_missing(scratch_db, tmp_path):
     """A local-video scene whose clip file is gone fails visibly —
-    never a silent re-search or substitution."""
+    never a silent re-search or substitution.
+
+    Phase 4, Gate 5: the failure now comes from the QA T7 fail-fast
+    at render start (before the slot / TTS), not from the asset-prep
+    stage after TTS — the message changed, the guarantee did not,
+    and no TTS is burned.
+    """
     session_factory, owner_id = scratch_db
     clip = _make_clip(tmp_path / "fixture-clip.mp4", duration=3.0)
     audio = _make_audio(tmp_path / "fixture-audio.mp3", duration=5.1)
@@ -1189,9 +1195,12 @@ def test_worker_fails_visibly_when_local_video_missing(scratch_db, tmp_path):
     plans = _rows(session_factory, ShotPlan, id=plan_id)
     assert len(plans) == 1
     assert plans[0].status == "failed"
-    assert "Local video for scene 1 is missing" in (
+    assert "QA T7" in (plans[0].error_message or "")
+    assert "scene 1 (local-video) asset file missing" in (
         plans[0].error_message or ""
     )
+    assert "wan_1_424242.mp4" in (plans[0].error_message or "")
+    tts.assert_not_called()
 
 
 # ── fetch_scene_clips: mode="local_video" hook ─────────────────────────────

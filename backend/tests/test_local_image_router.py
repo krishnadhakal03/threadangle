@@ -824,7 +824,13 @@ def test_worker_renders_local_image_scene(scratch_db, tmp_path):
 
 def test_worker_fails_visibly_when_local_image_missing(scratch_db, tmp_path):
     """A local-image scene whose PNG is gone is a visible failure
-    naming the scene — never a silent re-search or substitution."""
+    naming the scene — never a silent re-search or substitution.
+
+    Phase 4, Gate 5: the failure now comes from the QA T7 fail-fast
+    at render start (before the slot / TTS), not from the asset-prep
+    stage after TTS — the message changed, the guarantee did not,
+    and no TTS is burned.
+    """
     session_factory, owner_id = scratch_db
     audio = _make_audio(tmp_path / "fixture-audio.mp3", duration=6.0)
     plan_id = f"plan-{uuid.uuid4().hex[:8]}"
@@ -853,7 +859,11 @@ def test_worker_fails_visibly_when_local_image_missing(scratch_db, tmp_path):
             )
         )
     assert result["status"] == "failed", result
-    assert "Local image for scene 0 is missing" in result["error"]
+    assert "QA T7" in result["error"]
+    assert "scene 0 (local-image) asset file missing" in result["error"]
+    assert "/nonexistent/sdxl_0_999.png" in result["error"]
+    tts.assert_not_called()
     plan = _rows(session_factory, ShotPlan, id=plan_id)[0]
     assert plan.status == "failed"
-    assert "Local image for scene 0 is missing" in (plan.error_message or "")
+    assert "QA T7" in (plan.error_message or "")
+    assert "scene 0 (local-image) asset file missing" in (plan.error_message or "")
