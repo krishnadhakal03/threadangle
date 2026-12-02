@@ -91,10 +91,12 @@ export const api = {
     generateVideoFromPreview: (payload, idempotencyKey) => request('/generate/video/generate-from-preview', {
         method: 'POST',
         body: JSON.stringify(payload),
-        // Gate 6: a stable key per submission. NOTE: only the batch
-        // endpoint dedups on this header server-side today (Gate 4);
-        // /video/generate-from-preview ignores it — server-side dedup
-        // there is a follow-up, not part of this gate.
+        // Phase 2: the Runway preview path is DISABLED (quarantined) —
+        // the server now answers 410 for any non-stock scene. Stock-only
+        // previews still render here; AI-hero scenes render via the
+        // Shot Plan flow. The Idempotency-Key is still sent; only the
+        // batch endpoint dedups on it server-side today (Gate 4 adds
+        // server-side dedup to the new Shot Plan render endpoint).
         ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     }),
     regenerateSceneImage: (payload) => request('/generate/regenerate-scene-image', {

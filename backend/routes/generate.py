@@ -2453,6 +2453,25 @@ async def create_sports_final_stitch(
     }
 
 
+# Phase 2 — Runway preview path DISABLED (quarantined, not repaired).
+# The Runway branch of the generate-from-preview flow charged Runway
+# credits and marked generations "success" while returning no watchable
+# video (a JSON list of clip URLs in video_file — no stitching, no
+# audio, no captions). Any request whose approved scenes are not ALL
+# stock (method == "stock") is rejected with HTTP 410 at the route, and
+# the worker below fails fast with the same message if it is ever
+# reached with non-stock scenes. Stock-only previews still render via
+# this endpoint (that path demonstrably works — it produces a real
+# MP4). AI-hero scenes render via the Shot Plan flow (Phase 2, Gate 4).
+# Repair of the Runway path is a Phase 3+ decision, not part of Phase 2.
+_PREVIEW_RUNWAY_DISABLED_MSG = (
+    "The Runway preview render path is disabled: it charged Runway "
+    "credits and returned no watchable video (no stitching, audio, or "
+    "captions). Stock-only previews still render here; AI-hero scenes "
+    "render via the Shot Plan flow."
+)
+
+
 async def generate_video_from_approved_preview(
     generation_id: int,
     preview_id: str,
@@ -2926,6 +2945,19 @@ async def generate_video_from_approved_preview(
                         await recovery.commit()
                 return
 
+        # Phase 2 guard: the Runway branch below is unreachable by design
+        # (the route rejects non-stock scenes with 410 before queueing).
+        # Fail fast here too, so no future caller can reach Runway
+        # through this worker and spend credits on a path that returns
+        # no watchable video. The block below is kept for the Phase 3+
+        # repair — it is not deleted, just unreachable while this
+        # guard stands.
+        generation.status = "failed"
+        generation.error_message = _PREVIEW_RUNWAY_DISABLED_MSG
+        await session.commit()
+        await _upd(0, _PREVIEW_RUNWAY_DISABLED_MSG, "error")
+        return
+
         try:
             runway = RunwayMLClient()
 
@@ -3036,6 +3068,18 @@ async def generate_video_from_preview(
     current_user: User = Depends(require_video_render_access),
     db: AsyncSession = Depends(get_db),
 ):
+    # Phase 2: Runway preview path DISABLED (see
+    # _PREVIEW_RUNWAY_DISABLED_MSG). Mirror the worker's own branching
+    # exactly: a scene counts as stock only when method == "stock";
+    # anything else (including a missing method) would take the Runway
+    # branch, so it is rejected here — before any DB row, log line, or
+    # spend. Stock-only requests pass through unchanged.
+    if any(
+        str(scene.get("method", "")).lower() != "stock"
+        for scene in (request.approved_scenes or [])
+    ):
+        raise HTTPException(status_code=410, detail=_PREVIEW_RUNWAY_DISABLED_MSG)
+
     env_dry_run = is_video_dry_run_enabled()
     effective_dry_run = bool(request.dry_run or env_dry_run)
     diagnostic_reason = _preview_render_reason(
