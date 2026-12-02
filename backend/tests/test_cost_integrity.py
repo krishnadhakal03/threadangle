@@ -964,7 +964,8 @@ async def test_paid_tts_records_real_chars_in_video_free(scratch_db, tmp_path, m
 
 def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
     """0003 applies to a copy of the Phase 0 snapshot (user_version
-    0 -> 4 via the full chain — Gate 1 appended 0004 after 0003),
+    0 -> 5 via the full chain — Gate 1 appended 0004 after 0003,
+    Phase 3 Gate 1 appended 0005 after 0004),
     re-running is a no-op, and CostLedger + JobEvents are usable
     through the ORM with zero 'no such column' / 'no such table' —
     including the unique index rejecting a duplicate (generation,
@@ -981,10 +982,11 @@ def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
     ]
-    assert _user_version(db_path) == 4
+    assert _user_version(db_path) == 5
     assert run_migrations(db_path)["applied"] == []
-    assert _user_version(db_path) == 4
+    assert _user_version(db_path) == 5
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker as sync_sessionmaker

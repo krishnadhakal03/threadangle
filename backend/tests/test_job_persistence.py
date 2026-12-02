@@ -150,12 +150,13 @@ async def _seed_job(session_factory, **kwargs):
 # ── 0002 migration ───────────────────────────────────────────────────────────
 
 def test_0002_applies_to_snapshot_copy_version_1_to_2(tmp_path):
-    """0002 + 0003 + 0004 apply on top of 0001 (1 -> 4), re-run is a
+    """0002 + 0003 + 0004 + 0005 apply on top of 0001 (1 -> 5), re-run is a
     no-op, and the new columns/tables are usable through the ORM with
     zero 'no such column' / 'no such table'. (Gate 5: the chain gained
     0003_cost_ledger.sql, so the version after the real migrations
     dir runs was 3, not 2. Gate 1 (Phase 2) appended
-    0004_phase2_creative.sql, so it is 4 now.)"""
+    0004_phase2_creative.sql, so it was 4 then. Phase 3 Gate 1 appended
+    0005_phase2_followups.sql, so it is 5 now.)"""
     from migrations.runner import run_migrations
 
     if not SNAPSHOT.exists():
@@ -177,14 +178,15 @@ def test_0002_applies_to_snapshot_copy_version_1_to_2(tmp_path):
         "0002_job_persistence.sql",
         "0003_cost_ledger.sql",
         "0004_phase2_creative.sql",
+        "0005_phase2_followups.sql",
     ]
     assert second["previous_version"] == 1
-    assert second["current_version"] == 4
-    assert _user_version(db_path) == 4
+    assert second["current_version"] == 5
+    assert _user_version(db_path) == 5
 
     third = run_migrations(db_path)
     assert third["applied"] == []
-    assert third["current_version"] == 4
+    assert third["current_version"] == 5
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -404,8 +406,8 @@ def test_progress_survives_restart_and_orphans_recovered(tmp_path):
     assert result.returncode == 0, result.stderr[-3000:]
     assert "HEALTH 200 {'status': 'ok'}" in result.stdout, result.stdout
     assert "HAS_JOBS_GET True" in result.stdout
-    # Migrations ran on boot (0 -> 4: 0001 + 0002 + 0003 + 0004).
-    assert _user_version(db_path) == 4
+    # Migrations ran on boot (0 -> 5: 0001 + 0002 + 0003 + 0004 + 0005).
+    assert _user_version(db_path) == 5
 
     # Orphaned Generation rows are failed with the honest reason; the
     # persisted progress payload is intact.
