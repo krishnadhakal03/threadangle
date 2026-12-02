@@ -1,0 +1,135 @@
+# ThreadAngle Phase 3 — GPU architecture note (Gate 1)
+
+Local GPU engine: the laptop does the heavy work, measurably. This
+note is the architecture record for the foundation built in Gate 1.
+Tier code lands in Gates 3–8; nothing here runs a model yet.
+
+## Hardware this is built for
+
+HP OMEN 15: Ryzen 9 8940HX, **RTX 5070 Laptop 8 GB GDDR7**, 16 GB
+DDR5-5200, 954 GB SSD, Windows 11 Home 26H2, Studio Driver 621.47.
+The binding constraints are 8 GB VRAM and 16 GB RAM — everything
+below is shaped by them. The dev VM has no GPU: all GPU behaviour
+there is "available: False with a reason", never an exception.
+
+## Modules (Gate 1)
+
+| Module | Role |
+|---|---|
+| `backend/utils/gpu_capability.py` | Single source of truth for "what hardware is here": nvidia-smi parsing, ffmpeg NVENC probe, lazy torch import (torch only inside functions — the backend boots with no GPU and no torch), psutil RAM with `/proc/meminfo` fallback, 30 s cached JSON snapshot. Never raises on a GPU-less machine. |
+| `backend/utils/gpu_scheduler.py` | One heavy job at a time: FIFO `Semaphore(1)`, VRAM reservation + 800 MB headroom, `torch.cuda.empty_cache()` between jobs, OOM ladder (retry smaller → CPU fallback → cloud ONLY if `ALLOW_CLOUD_FALLBACK=1` and the job was approved for cloud). Every fallback is logged with its reason. |
+| `backend/utils/model_registry.py` + `backend/models.local.yaml` | The plan §5 manifest (M1–M8) in machine-readable form. A model whose file is absent reports `installed: False`; its tier refuses with a message naming the approved download command. |
+| `backend/requirements-gpu.txt` | Laptop-only pins (torch 2.9.1+cu128 floor — PROVISIONAL until Gate 0 passes — diffusers 0.43.0, transformers 5.25.0, accelerate 1.16.0, faster-whisper 1.2.1, kokoro 0.9.4, realesrgan 0.3.0, psutil 7.2.2, PyYAML 6.0.4). Never in base `requirements.txt`. |
+| `backend/routes/gpu.py` | `GET /api/generate/video/gpu-status` (read-only): GPU model, VRAM total/free, driver, torch CUDA, NVENC, current job. No auth change, no spend, no job control. |
+
+## Tiers (order is governing — plan §3)
+
+1. **Gate 3 — faster-whisper GPU** (small model, `float16`): real
+   word-level timestamps for karaoke captions, faster.
+2. **Gate 4 — NVENC encode**: `h264_nvenc` where present, libx264
+   where not; ffprobe validation before a video is marked complete.
+3. **Gate 5 — SDXL images**: local images between stock and the
+   motion-plate fallback; seeded, reproducible.
+4. **Gate 6 — Real-ESRGAN** (conditional): only if it wins ≥ 2 of 3
+   on the phone side-by-side bar vs ffmpeg lanczos.
+5. **Gate 7 — Kokoro TTS** (conditional): only if it ties/beats Edge
+   TTS in the blind listen and the user picks it blind.
+6. **Gate 8 — Wan 2.1 1.3B video** (experimental, last, not
+   mandatory): 480p, 5 s clips. Kill condition: one 5 s clip > 10 min
+   or unfixable OOM → re-scope to images + upscaling only.
+
+Router order once all tiers land: stock → local-image → local-video
+→ motion-plate → cloud-hero. (Gate 1 changes no routing.)
+
+## Fallbacks (the explicit-fallback rule)
+
+Every GPU tier degrades to the current CPU/stock path when the GPU
+is absent or out of memory — a fallback is **logged with its
+reason, never silent**. An unmatched scene is a decision the user
+sees and approves, or a visible failure — never a silent
+substitution. Cloud fallback is off by default
+(`ALLOW_CLOUD_FALLBACK=0`); it needs an approved cloud job AND the
+env flag.
+
+## VRAM budget (one model at a time, enforced by the scheduler)
+
+| Tier | VRAM |
+|---|---|
+| faster-whisper small | ~1 GB |
+| SDXL | ~4–5.5 GB |
+| Real-ESRGAN (tiled) | < 4 GB |
+| Kokoro | ~0.5 GB |
+| Wan 2.1 1.3B | 8.19 GB claimed (native) / 11 GB (diffusers docs) — **documented exception** to the 7168 MB cap: runs alone, CPU offload for T5/VAE, micro-benchmark decides |
+
+`GPU_MAX_VRAM_MB=7168` is the budget for the SDXL-era tiers (800 MB
+headroom on the 8 GB card). Nothing runs concurrently with a heavy
+job — the scheduler's `Semaphore(1)` is the enforcement.
+
+## Environment variables (Appendix C)
+
+| Var | Default | Meaning |
+|---|---|---|
+| `LOCAL_GPU_ENABLED` | `auto` | `auto` (use GPU when present) / `off` (force CPU) / `on` (fail loudly if no GPU; benchmark runs only) |
+| `GPU_MAX_VRAM_MB` | `7168` | VRAM budget for SDXL-era tiers; Wan is the documented exception |
+| `GPU_MAX_CONCURRENT_JOBS` | `1` | Heavy jobs run one at a time |
+| `ALLOW_CLOUD_FALLBACK` | `0` | Cloud fallback off by default; `1` only with an approved cloud job |
+| `LOCAL_MODEL_ALLOW_DOWNLOAD` | `0` | Model downloads need explicit approval with the size shown first |
+| `VIDEO_ENCODER` | `auto` | `auto` (NVENC when available) / `cpu` (force libx264) |
+| `WHISPER_MODEL_DIR` | `C:\AI\models\whisper` (laptop) | Where faster-whisper weights live; absent file = refusal, never a silent download (Gate 3) |
+| `KOKORO_ENABLED` / `KOKORO_VOICE` | `0` / `af_heart` | Gate 7; off until adopted |
+
+## Model paths (laptop)
+
+Models live in `C:\AI\models` on the laptop, never in git. Full set
+(M1–M8) is ~26 GB — see `backend/models.local.yaml` for the
+per-model record (size, license, download command, gate). Each line
+is individually approvable; M4/M5/M6 download only if their gate's
+condition is met. `LOCAL_MODEL_ALLOW_DOWNLOAD=0` by default.
+
+## Render slot (GPU-aware)
+
+`utils/render_guard.py`: a GPU job reserves the GPU (via
+`gpu_scheduler`) as well as the render slot, so a GPU job and a CPU
+job can never run concurrently. A second job — GPU or CPU — still
+gets 429 + `Retry-After: 60`. Default stays 1 concurrent render.
+
+## How to add a tier
+
+1. Add the model to `backend/models.local.yaml` (size, VRAM, license,
+   approved download command) and the library to
+   `backend/requirements-gpu.txt` (pinned, verified version).
+2. Write `backend/utils/local_<tier>.py` with a lazy load (never at
+   import — the backend boots without the model), a `require_model()`
+   refusal when the file is absent, and seed recording in the
+   filename + `job_events` where generation is seeded.
+3. Add the tier to the Asset Router order (stock → … → motion-plate
+   → cloud-hero) with an explicit fallback to the next tier, logged.
+4. Route heavy work through `gpu_scheduler.run_heavy_job()` (VRAM
+   request in MB, CPU fallback, cloud only when approved).
+5. Add tests: tier order, absent-model refusal naming the download
+   command, OOM → fallback path, determinism check on the laptop.
+6. If the module imports torch/diffusers, add its filename to
+   `PHASE3_GPU_ALLOWLIST` in `backend/tests/test_phase2_no_gpu.py`
+   (the allowlist test asserts the exact list — widening it is a
+   reviewed change) and keep the import lazy.
+
+## What Gate 1 deliberately did NOT change
+
+- `/generate-hooks` (`backend/routes/free.py`) and
+  `POST /video/generate-from-preview` (`backend/routes/generate.py`):
+  both stay **LEAVE-AS-IS** (plan §12 defaults — the user chose
+  "start building now" without answering those decisions).
+  `/generate-hooks` stays a standalone user-initiated paid Claude
+  call, documented as deliberately ungated. The Runway preview path
+  stays as Phase 2 left it: non-stock scenes 410, stock path live.
+- No routing change, no TTS chain change, no encoder change — those
+  land with their tiers in Gates 3–8.
+
+## Unverified (laptop-only)
+
+- Gate 0 smoke test (S1–S6) is UNVERIFIED — the torch pin
+  (`2.9.1+cu128`) is the plan floor, provisional until S4 passes on
+  the laptop.
+- All GPU behaviour on this VM is the no-GPU path (`available:
+  False`); real CUDA, NVENC, SDXL, Wan and benchmark numbers are
+  laptop-only (Gates 3–9).

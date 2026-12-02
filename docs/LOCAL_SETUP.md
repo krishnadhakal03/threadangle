@@ -93,3 +93,39 @@ estimate is within ±10% of the laptop's real Edge TTS narration
   into `.env.example` — dummy placeholders only.
 - Windows execution of the `.ps1` itself is verified on the OMEN laptop,
   not on the Linux dev VM.
+
+## Phase 3 — local GPU (Gate 1)
+
+The GPU engine is laptop-only (OMEN, RTX 5070 Laptop 8 GB). Full
+architecture note: `docs/PHASE3_GPU.md`. On a machine with no GPU
+the backend boots normally and `GET /api/generate/video/gpu-status`
+returns `available: False` with a reason — that is the correct
+answer there, not an error.
+
+**Install (laptop, separate venv — never the base venv):**
+
+```powershell
+python -m venv backend\venv-gpu
+backend\venv-gpu\Scripts\pip install -r backend\requirements-gpu.txt
+```
+
+The torch pin (`2.9.1+cu128`) is the plan floor and is PROVISIONAL
+until the Gate 0 smoke test passes on the laptop
+(`.\scripts\gpu_smoke_test.ps1`, checks S1–S6) — pin the version
+that passes S4. Never add `requirements-gpu.txt` to the base
+`requirements.txt`: the base backend must boot with no GPU and no
+torch installed.
+
+**GPU env vars** (all in `backend/.env.example`, all optional —
+defaults are safe): `LOCAL_GPU_ENABLED=auto`,
+`GPU_MAX_VRAM_MB=7168`, `GPU_MAX_CONCURRENT_JOBS=1`,
+`ALLOW_CLOUD_FALLBACK=0`, `LOCAL_MODEL_ALLOW_DOWNLOAD=0`,
+`VIDEO_ENCODER=auto`. `LOCAL_MODEL_ALLOW_DOWNLOAD=0` by default —
+a model download needs explicit approval with the size shown
+first. Models live in `C:\AI\models` (see
+`backend/models.local.yaml` for the per-model manifest, ~26 GB for
+the full M1–M8 set); each line is individually approvable.
+
+**Check the GPU from the API:** `GET /api/generate/video/gpu-status`
+— GPU model, VRAM total/free, driver, torch CUDA, NVENC available,
+current job. Read-only; no spend, no job control.
