@@ -5,6 +5,11 @@ from typing import List, Dict
 from pathlib import Path
 import os
 
+from sqlalchemy import select, and_, or_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+from models import Generation, User
 from utils.seo import generate_seo
 from utils.thumbnail import generate_thumbnail
 from utils.captions import build_word_timestamps, build_srt_from_words
@@ -70,10 +75,46 @@ async def generate_thumbnail_image(req: ThumbnailRequest, _=Depends(require_full
 
 
 @router.get("/thumbnail/download/{filename}")
-async def download_thumbnail(filename: str, _=Depends(require_full_access_user)):
+async def download_thumbnail(
+    filename: str,
+    current_user: User = Depends(require_full_access_user),
+    db: AsyncSession = Depends(get_db),
+):
     if ".." in filename or "/" in filename or "\\" in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    file_path = Path(__file__).resolve().parents[1] / "generated_videos" / "thumbnails" / filename
+    # Ownership check, mirroring the video download endpoint in
+    # routes/generate.py: a thumbnail that belongs to a generation may only
+    # be served to that generation's owner. Generation thumbnails are stored
+    # as run-relative paths (e.g. "<run>/<slug>.jpg"), so match the requested
+    # file against the bare name or a path ending in it.
+    # Escape LIKE wildcards in the filename so it matches literally.
+    _like_filename = filename.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = await db.execute(
+        select(Generation).where(
+            and_(
+                Generation.input_type == "video",
+                Generation.status.in_(["success", "completed"]),
+                or_(
+                    Generation.video_thumbnail == filename,
+                    Generation.video_thumbnail.like(f"%/{_like_filename}", escape="\\"),
+                ),
+            )
+        )
+    )
+    owners = {g.user_id for g in rows.scalars().all()}
+    if owners and current_user.id not in owners:
+        raise HTTPException(status_code=403, detail="Thumbnail not found.")
+    # No generation references this file: it is a standalone thumbnail from
+    # POST /thumbnail (Pillow composer), which has no owning generation row.
+    # It is served only to an authenticated full-access user; its content is
+    # derived from topic/niche alone and carries no other user's data.
+    thumb_dir = (Path(__file__).resolve().parents[1] / "generated_videos" / "thumbnails").resolve()
+    try:
+        file_path = (thumb_dir / filename).resolve()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    if thumb_dir not in file_path.parents:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Thumbnail not found.")
     return FileResponse(path=str(file_path), media_type="image/png", filename=filename)

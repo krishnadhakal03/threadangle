@@ -78,7 +78,7 @@ def start_backend():
         "main:app", 
         "--reload", 
         "--port", "8000",
-        "--host", "0.0.0.0"
+        "--host", "127.0.0.1"
     ], cwd=backend_dir)
 
 def start_frontend():

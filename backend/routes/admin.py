@@ -1,6 +1,7 @@
+import hmac
 import os
 from typing import Optional
-from fastapi import APIRouter, Header, HTTPException, Depends
+from fastapi import APIRouter, Header, HTTPException, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
@@ -12,12 +13,45 @@ from email_service import get_smtp_config, send_admin_test_email
 
 router = APIRouter()
 
-@router.get("/stats")
-async def get_admin_stats(x_admin_password: str = Header(None), db: AsyncSession = Depends(get_db)):
+# ── Admin auth: constant-time comparison + brute-force throttle ─────────────
+# In-memory failed-attempt log, keyed by client IP: 5 failed attempts within
+# 10 minutes locks that IP out (429) until the window passes. Phase 1 local
+# single-user scope makes in-memory state acceptable; a successful login
+# clears the IP's failure history.
+_MAX_ADMIN_FAILURES = 5
+_ADMIN_FAILURE_WINDOW = timedelta(minutes=10)
+_admin_failures: dict[str, list[datetime]] = {}
+
+
+def _client_ip(request: Request | None) -> str:
+    if request is None or request.client is None:
+        return "unknown"
+    return request.client.host or "unknown"
+
+
+def _check_admin(x_admin_password: str, request: Request | None = None):
     admin_password = os.getenv("ADMIN_PASSWORD")
-    if not x_admin_password or x_admin_password != admin_password:
+    ip = _client_ip(request)
+    now = datetime.utcnow()
+    failures = [t for t in _admin_failures.get(ip, []) if now - t < _ADMIN_FAILURE_WINDOW]
+    if len(failures) >= _MAX_ADMIN_FAILURES:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed admin attempts. Try again later.",
+        )
+    # Fail closed when no admin password is configured, and compare in
+    # constant time (hmac.compare_digest) so response time does not leak
+    # how much of a guessed password is correct.
+    if not x_admin_password or not admin_password or not hmac.compare_digest(x_admin_password, admin_password):
+        failures.append(now)
+        _admin_failures[ip] = failures
         raise HTTPException(status_code=401, detail="Invalid admin password")
-    
+    _admin_failures.pop(ip, None)
+
+
+@router.get("/stats")
+async def get_admin_stats(request: Request, x_admin_password: str = Header(None), db: AsyncSession = Depends(get_db)):
+    _check_admin(x_admin_password, request)
     # Overview Stats
     total_users = (await db.execute(select(func.count(User.id)))).scalar()
     
@@ -78,23 +112,19 @@ async def get_admin_stats(x_admin_password: str = Header(None), db: AsyncSession
     }
 
 
-def _check_admin(x_admin_password: str):
-    admin_password = os.getenv("ADMIN_PASSWORD")
-    if not x_admin_password or x_admin_password != admin_password:
-        raise HTTPException(status_code=401, detail="Invalid admin password")
-
 
 # ─── User Management ──────────────────────────────────────────────────────────
 
 @router.get("/users")
 async def get_all_users(
+    request: Request,
     x_admin_password: str = Header(None),
     db: AsyncSession = Depends(get_db),
     search: str = "",
     limit: int = 100,
     offset: int = 0,
 ):
-    _check_admin(x_admin_password)
+    _check_admin(x_admin_password, request)
 
     query = select(User)
     if search:
@@ -146,10 +176,11 @@ class AdminTestEmailRequest(BaseModel):
 async def update_user(
     user_id: int,
     update_data: UserUpdate,
+    request: Request,
     x_admin_password: str = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
-    _check_admin(x_admin_password)
+    _check_admin(x_admin_password, request)
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -175,10 +206,11 @@ async def update_user(
 @router.post("/users/{user_id}/reset-usage")
 async def reset_user_usage(
     user_id: int,
+    request: Request,
     x_admin_password: str = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
-    _check_admin(x_admin_password)
+    _check_admin(x_admin_password, request)
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -193,9 +225,10 @@ async def reset_user_usage(
 @router.post("/email/test")
 async def send_test_email(
     payload: AdminTestEmailRequest,
+    request: Request,
     x_admin_password: str = Header(None),
 ):
-    _check_admin(x_admin_password)
+    _check_admin(x_admin_password, request)
 
     target_email = payload.to_email or get_smtp_config()["username"]
     if not target_email:
