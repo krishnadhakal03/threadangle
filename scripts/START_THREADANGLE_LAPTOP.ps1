@@ -43,7 +43,24 @@ foreach ($cmd in @("python", "node", "npm", "ffmpeg")) {
     }
 }
 Write-Host "python:  $(python --version 2>&1)"
-Write-Host "node:    $(node --version)"
+# ── Node floor (Phase 4, Gate 2) ───────────────────────────────────────────
+# Remotion's templates require ^20.19.0 || ^22.13.0 || >=24. An older
+# Node fails LATER with a mysterious render error — so the launcher
+# refuses HERE with a named message instead.
+function Test-NodeVersionFloor([string]$VersionString) {
+    # Returns $true when $VersionString ("v20.19.0") passes the floor.
+    if ($VersionString -notmatch '^v?(\d+)\.(\d+)\.(\d+)') { return $false }
+    $major = [int]$Matches[1]; $minor = [int]$Matches[2]
+    if ($major -eq 20) { return $minor -ge 19 }
+    if ($major -eq 22) { return $minor -ge 13 }
+    if ($major -ge 24) { return $true }
+    return $false
+}
+$NodeVersion = (node --version).Trim()
+if (-not (Test-NodeVersionFloor $NodeVersion)) {
+    Fail "Node $NodeVersion is below the ThreadAngle floor (20.19+ / 22.13+ / 24+). Install Node 20.19+, 22.13+ or 24+ (https://nodejs.org) and re-run — an older Node fails later with a mysterious Remotion render error instead of this message."
+}
+Write-Host "node:    $NodeVersion (floor OK: 20.19+ / 22.13+ / 24+)"
 Write-Host "ffmpeg:  $((ffmpeg -version | Select-Object -First 1))"
 
 if (-not (Test-Path (Join-Path $BackendDir ".env"))) {

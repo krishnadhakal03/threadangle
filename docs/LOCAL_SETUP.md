@@ -143,7 +143,7 @@ renders one 3-second light segment — see the Gate 0 report in
 **Prerequisites (laptop):**
 
 - Node.js ≥ 20.19 (`node --version` — the launcher enforces the
-  floor from Gate 2; until then check by hand). Remotion's own
+  floor from Gate 2). Remotion's own
   templates require `^20.19.0 || ^22.13.0 || >=24`.
 - The `remotion/` package installed (own `package.json`, own
   `node_modules` — never into the backend or frontend):
@@ -162,3 +162,56 @@ to `1` only when Gate 1 adopts Remotion),
 `REMOTION_RENDER_TIMEOUT_S=600`,
 `REMOTION_TMPDIR=` (unset = workspace temp — never system
 `/tmp`).
+
+## Phase 4 — Production reliability (Gate 2)
+
+Full note: `docs/PHASE4_RELIABILITY.md`. Gate 2 adds no new
+rendering capability.
+
+**Nightly backup scheduler (laptop-only registration):**
+
+- Prerequisite: the `sqlite3` CLI on PATH
+  (`winget install SQLite.SQLite`). Both the backup script and
+  the scheduler script REFUSE without it.
+- Register (once, from PowerShell):
+  `.\scripts\register_backup_task.ps1` — daily 03:00 local,
+  task name `ThreadAngleNightlyBackup`, runs
+  `scripts\backup_db.ps1` (14-day retention, dump-hash verified).
+  Dry-run first: `.\scripts\register_backup_task.ps1 -DryRun`.
+  Change the time: `-Time "02:30"`. Remove it:
+  `-Unregister`.
+- The task runs as you, while signed in; a missed run (laptop
+  off / signed out at 03:00) starts at the next sign-in.
+- Off-host copy stays optional: `-OffHostPath \\NAS\backups`
+  (an unreachable location only warns — the local backup already
+  succeeded and is verified).
+- **UNVERIFIED until the laptop session:** the script + docs are
+  VM-verifiable, the registered task is not. After registering,
+  check `Get-ScheduledTask -TaskName 'ThreadAngleNightlyBackup'`
+  and look for `backups\threadangle-<timestamp>.db.zip` after
+  the first run.
+
+**Render lockfile + TMPDIR discipline:**
+
+- Render ONE Remotion segment at a time with
+  `scripts\render_remotion_segment.ps1 -Composition <name> -Out
+  <path.mp4>` — it holds a lockfile (default
+  `<repo>\tmp_remotion\.render_lock`, or `$env:REMOTION_TMPDIR`)
+  for the whole render and refuses when another render holds it.
+  Re-run with `-Force` ONLY if you are sure no render is running.
+- Temp goes to the workspace temp dir, never system `/tmp`
+  (TMPDIR/TEMP/TMP are set for the child process).
+- This ships even if Gate 1 rejects Remotion — it documents the
+  discipline and refuses with a named error when the `remotion/`
+  package is absent.
+
+**Monthly cost report (ledger actuals only):**
+`GET /api/generate/video/cost-report?month=YYYY-MM` — per-provider
+totals, dry-run months return $0, unknown months return empty
+totals (not an error). `COST_REPORT_MONTHS=12` in
+`backend/.env.example` documents the retention window; the ledger
+is never pruned.
+
+**Export bundle (one download):**
+`GET /api/generate/video/{generation_id}/export-bundle` — a zip
+of MP4 + thumbnail + metadata JSON.

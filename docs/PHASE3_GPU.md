@@ -340,6 +340,15 @@ condition is met. `LOCAL_MODEL_ALLOW_DOWNLOAD=0` by default.
 job can never run concurrently. A second job — GPU or CPU — still
 gets 429 + `Retry-After: 60`. Default stays 1 concurrent render.
 
+**Render lockfile + TMPDIR discipline (Phase 4, Gate 2):** the same
+one-render-at-a-time rule extends to Remotion renders, which run
+headless Chromium + ffmpeg and OOM each other on 16 GB RAM just as
+easily. `scripts/render_remotion_segment.ps1` is the single command
+that renders one segment: it holds a lockfile for the whole render
+(a second render finding it REFUSES with the holder named) and sets
+TMPDIR/TEMP/TMP to the workspace temp dir for the child process,
+never system `/tmp`. Full note: `docs/PHASE4_RELIABILITY.md`.
+
 ## How to add a tier
 
 1. Add the model to `backend/models.local.yaml` (size, VRAM, license,
