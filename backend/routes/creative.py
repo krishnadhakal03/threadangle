@@ -86,6 +86,7 @@ from utils.batch_queue import create_batch_row, find_batch_by_idempotency_key
 from utils.asset_router import (
     apply_routing,
     plan_routing_warnings,
+    record_local_image_event,
     route_plan,
 )
 from utils.cost import (
@@ -997,11 +998,17 @@ async def create_plan(
     # spends $0 and makes no provider call (no stock search, no
     # hero); live routing searches stock and may select an approved
     # hero scene within the stated budget.
+    # Gate 5, Phase 3: the plan id is generated BEFORE routing so
+    # route-time SDXL plates land in generated_videos/<plan_id>/
+    # (the run_id the plan names) instead of an anonymous staging
+    # directory.
+    plan_id = str(uuid.uuid4())
     routing_results, routing_warnings = await route_plan(
         shot_plan["scenes"],
         budget=routing_budget,
         approvals=routing_approvals,
         dry_run=dry_run,
+        run_id=plan_id,
     )
     routing_by_idx = {
         int(scene.get("idx", 0)): result
@@ -1061,6 +1068,7 @@ async def create_plan(
         directed_scenes=shot_plan["scenes"],
         planned_duration_s=float(script_plan["total_seconds"]),
         routing=routing_by_idx,
+        plan_id=plan_id,
     )
     # ── Gate 5: record the routing decisions ──────────────────────
     # Every fallback proposal gets a job_events row (the audit trail
@@ -1084,6 +1092,16 @@ async def create_plan(
                     f"scene {scene_row.id} (idx {scene_row.idx}) "
                     f"fallback proposed: {result['reason']}"
                 ),
+            )
+        elif result["asset_source"] == "local-image" and not dry_run:
+            # Gate 5, Phase 3: the seed is in the filename AND in
+            # job_events, so the plate can be regenerated exactly.
+            await record_local_image_event(
+                db,
+                job_id=shot_plan_row.id,
+                scene_idx=int(scene_row.idx),
+                image_path=str(result["asset_ref"]),
+                seed=result.get("seed"),
             )
         elif result["asset_source"] == "runway" and not dry_run:
             await record_costs(
@@ -1292,6 +1310,7 @@ async def _persist_shot_plan(
     directed_scenes: list[dict],
     planned_duration_s: float,
     routing: dict[int, dict] | None = None,
+    plan_id: str | None = None,
 ) -> ShotPlan:
     """Store a Gate 3 chain run as a draft Shot Plan + its scenes.
     Adds the rows and flushes; the caller commits (the /plan endpoint
@@ -1301,9 +1320,12 @@ async def _persist_shot_plan(
     created already routed — matched with a real ``asset_ref``, or
     fallback-proposed with its reason and ``asset_ref`` None. Without
     it (the Gate 4 unit tests), scenes start ``asset_status=
-    "unmatched"`` as before."""
+    "unmatched"`` as before. ``plan_id`` (Gate 5, Phase 3) lets the
+    caller fix the id before routing, so route-time SDXL plates can
+    land in ``generated_videos/<plan_id>/``; when omitted the id is
+    generated here, as before."""
     plan = ShotPlan(
-        id=str(uuid.uuid4()),
+        id=plan_id or str(uuid.uuid4()),
         generation_id=generation_id,
         user_id=user_id,
         topic=topic,
@@ -1422,7 +1444,8 @@ async def route_shot_plan(
     skipped_ids = [s.id for s in scenes if _settled(s)]
     before = {s.id: (s.asset_status, s.fallback_reason) for s in routable}
     results, _ = await route_plan(
-        routable, budget=budget, approvals=approvals, dry_run=dry_run
+        routable, budget=budget, approvals=approvals, dry_run=dry_run,
+        run_id=plan.id,
     )
     generation = None
     if plan.generation_id is not None:
@@ -1447,6 +1470,18 @@ async def route_shot_plan(
                     f"scene {scene_row.id} (idx {scene_row.idx}) "
                     f"fallback proposed: {result['reason']}"
                 ),
+            )
+        elif (
+            result["asset_source"] == "local-image"
+            and not dry_run
+        ):
+            # Gate 5, Phase 3: seed in the filename AND job_events.
+            await record_local_image_event(
+                db,
+                job_id=plan.id,
+                scene_idx=int(scene_row.idx),
+                image_path=str(result["asset_ref"]),
+                seed=result.get("seed"),
             )
         elif (
             result["asset_source"] == "runway"

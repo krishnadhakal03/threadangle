@@ -1,20 +1,35 @@
-"""Asset Router (Phase 2, Gate 5) — stock → motion-plate → cloud-AI hero.
+"""Asset Router (Phase 2, Gate 5) — stock → local-image → motion-plate
+→ cloud-AI hero.
 
-Tier order (plan §Gate 5, §3 F8):
+Tier order (plan §Gate 5, §3 F8; Gate 5 adds the local-image tier):
   1. **Stock** — reuse ``_search_pexels_video()`` /
      ``_search_pixabay_video()`` from ``utils.video_pipeline``
      (imported, not reimplemented). A match sets
      ``asset_source=stock``, ``asset_status=matched``.
-  2. **Motion-plate** — the existing Pillow card builders (the
+  2. **Local-image** (Phase 3, Gate 5) — SDXL generation on the
+     laptop (``utils.local_image``), attempted only when the GPU is
+     available, the model is installed (registry says so), and the
+     scene is not dry-run. A generated plate sets
+     ``asset_source=local-image``, ``asset_status=matched`` with
+     ``asset_ref`` the PNG path and the seed recorded in the
+     result (and in ``job_events`` by the caller). A failed
+     generation — or a refused one (model absent) — falls back to
+     the motion-plate proposal below, with the reason recorded:
+     the fallback is still proposed and approved, never
+     substituted silently.
+  3. **Motion-plate** — the existing Pillow card builders (the
      non-stock path in ``video_pipeline.py``). A motion-plate is
      NEVER a silent match: it is proposed as exactly one fallback
      per unmatched scene (``asset_status=fallback-proposed``,
      ``asset_ref=None``) and must be approved by the user (Gate 4's
      ``approve-fallback`` endpoint) before the plan can render.
      The ``max_non_stock_scenes = 2`` cap (``video_pipeline.py:876``)
-     is surfaced as a plan-level warning with the count, never
-     applied silently.
-  3. **Cloud-AI hero** — ``select_runway_model()``
+     counts motion-plate scenes (plates) ONLY — a generated visual
+     (local-image / local-video) is a real visual, not filler, and
+     does NOT count against the cap (Gate 5 cap-rule change; see
+     ``plan_routing_warnings``). The cap is surfaced as a
+     plan-level warning with the count, never applied silently.
+  4. **Cloud-AI hero** — ``select_runway_model()``
      (``utils.visual_scoring``): hook scene or score >= 8, budget
      guardrail against the TRUE scene cost, approval-gated (the
      caller must mark hero scenes approved — see ``approvals``),
@@ -22,9 +37,10 @@ Tier order (plan §Gate 5, §3 F8):
      router itself writes no ledger rows; it returns the planned
      ``credits_cost``). Hero only; never the default.
 
-No local tiers in Phase 2. SDXL / Wan images and video are Phase 3
-and do not appear in the router or in the ``asset_source`` enum
-(``stock | motion-plate | runway`` only).
+No Wan local-video tier yet — that is Gate 8. The enum is
+``stock | local-image | motion-plate | runway`` (``local-video``
+joins the enum in Gate 5's model/UI change; the router tier lands
+in Gate 8).
 
 THE RULE, ENFORCED (not a convention):
   * The router NEVER writes an ``asset_ref`` for an unmatched scene
@@ -53,21 +69,30 @@ on-screen text a plate can be built from — see
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
+from utils import local_image
 from utils.cost import record_job_event
+from utils.model_registry import ModelNotInstalledError
 from utils.video_pipeline import _search_pexels_video, _search_pixabay_video
 from utils.visual_scoring import MODEL_CREDITS, score_scene_heuristic, select_runway_model
 
 logger = logging.getLogger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────────────
-#: Phase 2 asset sources only — no local tiers (Phase 3).
-ASSET_SOURCES = ("stock", "motion-plate", "runway")
+#: Phase 3, Gate 5: the local-image tier joins the enum. ``local-video``
+#: (Gate 8) is in the enum for the model/UI; the router tier lands then.
+ASSET_SOURCES = ("stock", "local-image", "motion-plate", "runway")
+#: Scenes that are real generated visuals, not filler plates — they do
+#: NOT count against the motion-plate cap (Gate 5 cap-rule change).
+GENERATED_VISUAL_SOURCES = ("local-image", "local-video")
 #: Mirrors the non-stock cap in video_pipeline.py:876
 #: (``max_non_stock_scenes = 2`` inside ``_apply_scene_asset_strategy``).
 #: The router SURFACES it as a warning; it never silently drops a fallback.
+#: The cap counts motion-plate scenes ONLY (Gate 5) — see
+#: ``plan_routing_warnings``.
 MAX_NON_STOCK_SCENES = 2
 #: How many primary stock queries are tried before the one broader attempt.
 MAX_PRIMARY_QUERIES = 2
@@ -246,6 +271,75 @@ def _motion_plate_fallback(scene: Any, reason_prefix: str) -> dict:
     }
 
 
+# ── Local-image tier (Phase 3, Gate 5) ────────────────────────────────────
+
+def _local_image_prompt(scene: Any) -> tuple[str, str | None]:
+    """(prompt, negative prompt) for an SDXL generation, from the
+    Visual Director's scene record: the visual description first,
+    narration as the fallback. A scene may carry its own
+    ``negative_prompt``; otherwise ``local_image`` applies its
+    standing default."""
+    prompt = str(
+        _field(scene, "visual_description", default="")
+        or _field(scene, "source_text", "narration_text", default="")
+        or ""
+    ).strip()
+    negative = _field(scene, "negative_prompt", default=None)
+    return prompt, (str(negative).strip() if negative else None)
+
+
+async def _try_local_image(
+    scene: Any, run_id: str | None
+) -> tuple[str | None, int | None, str]:
+    """Attempt one SDXL generation for a stock-missed scene.
+
+    Returns ``(image_path, seed, note)``. ``image_path`` is set only
+    on success; ``note`` always explains what happened — a success
+    names the seed, a skip/refusal names the reason (a refused
+    model names the approved download command), a failure names
+    the error. The caller falls back to the motion-plate proposal
+    whenever ``image_path`` is ``None``; nothing here raises.
+    Generation runs in a thread (diffusers blocks the event loop).
+    """
+    avail = local_image.availability()
+    if not avail["gpu_available"]:
+        return None, None, (
+            "Local-image skipped: no GPU available "
+            f"({avail['reason']}). "
+        )
+    if not avail["model_installed"]:
+        # Refused, loudly: the message names the approved download
+        # command (the model file is absent — never a silent
+        # download, never a silent fallback).
+        try:
+            local_image.require_model()
+        except ModelNotInstalledError as exc:
+            return None, None, f"Local-image refused: {exc}. "
+        return None, None, "Local-image refused: SDXL model not installed. "
+    prompt, negative = _local_image_prompt(scene)
+    if not prompt:
+        return None, None, (
+            "Local-image skipped: the scene has no visual description "
+            "or narration to prompt from. "
+        )
+    idx = int(_field(scene, "idx", default=0) or 0)
+    try:
+        path = await asyncio.to_thread(
+            local_image.generate_image,
+            prompt,
+            negative,
+            scene_idx=idx,
+            run_id=run_id,
+        )
+    except Exception as exc:  # noqa: BLE001 — a failed generation falls back
+        logger.warning("[ASSET_ROUTER] local-image generation failed: %s", exc)
+        return None, None, f"Local-image generation failed ({exc}); "
+    seed = local_image.parse_sdxl_seed(path)
+    return path, seed, (
+        f"Local image generated (SDXL, seed {seed}) at {path}. "
+    )
+
+
 # ── The router ───────────────────────────────────────────────────────────────
 
 async def route_scene(
@@ -254,6 +348,7 @@ async def route_scene(
     approvals: Any = None,
     *,
     dry_run: bool = False,
+    run_id: str | None = None,
 ) -> dict:
     """Route ONE scene to its asset tier.
 
@@ -267,10 +362,13 @@ async def route_scene(
     ``credits_cost``, ``visual_score``, ``runway_model``,
     ``queries_tried`` and ``fallback_query``.
 
-    Tier order: stock → motion-plate fallback → cloud-AI hero (hero
-    only when approved + budgeted + not dry-run; hero is checked
-    BEFORE stock so an approved hero scene is never silently
-    replaced by a stock clip).
+    Tier order: stock → local-image → motion-plate fallback →
+    cloud-AI hero (hero only when approved + budgeted + not
+    dry-run; hero is checked BEFORE stock so an approved hero scene
+    is never silently replaced by a stock clip). ``run_id`` scopes
+    the generated-image output directory
+    (``generated_videos/<run_id>/``); when omitted, the image goes
+    to the ``sdxl`` staging directory.
     """
     idx = int(_field(scene, "idx", default=0) or 0)
     part = str(_field(scene, "part", default="body") or "body").strip().lower()
@@ -411,8 +509,34 @@ async def route_scene(
             f"{primary_queries!r}; no broader query could be formed. "
         )
 
-    # ── Tier 2: exactly one fallback — the motion-plate ─────────────────
-    result = _motion_plate_fallback(scene, f"{hero_note}{broader_note}")
+    # ── Tier 2: local-image (Phase 3, Gate 5) ─────────────────────
+    # Stock missed. Before the motion-plate fallback, try a real
+    # generated visual — only when the GPU is available, the model
+    # is installed, and this is not a dry-run (dry-run returns
+    # above, before any provider call). A failed or refused
+    # generation falls back to the motion-plate proposal below,
+    # with the reason recorded — never a silent substitution.
+    image_path, seed, local_note = await _try_local_image(scene, run_id)
+    if image_path:
+        reason = (
+            f"{hero_note}{broader_note}{local_note}Seed {seed} "
+            "recorded in the filename and in job_events, so the "
+            "plate can be regenerated exactly."
+        )
+        return {
+            **base,
+            "asset_source": "local-image",
+            "asset_ref": image_path,
+            "asset_status": "matched",
+            "reason": reason,
+            "allocation_reason": reason,
+            "seed": seed,
+        }
+
+    # ── Tier 3: exactly one fallback — the motion-plate ─────────────
+    result = _motion_plate_fallback(
+        scene, f"{hero_note}{broader_note}{local_note}"
+    )
     result["queries_tried"] = queries_tried
     result["fallback_query"] = broader_query
     return {**base, **result}
@@ -424,16 +548,18 @@ async def route_plan(
     budget: float = 0.0,
     approvals: Any = None,
     dry_run: bool = False,
+    run_id: str | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Route every scene of a plan, in idx order.
 
     The Runway budget is shared: each hero scene's ``credits_cost``
     is subtracted from the remaining budget before the next scene is
     routed, so the plan can never commit more hero credits than it
-    has. Returns ``(results, warnings)`` — ``results`` aligned with
-    the input scene order, ``warnings`` the plan-level warnings
-    (today: the motion-plate cap, surfaced with its count, never
-    applied silently).
+    has. ``run_id`` scopes generated-image output (see
+    :func:`route_scene`). Returns ``(results, warnings)`` —
+    ``results`` aligned with the input scene order, ``warnings``
+    the plan-level warnings (today: the motion-plate cap, surfaced
+    with its count, never applied silently).
     """
     remaining = max(0.0, float(budget or 0.0))
     order = sorted(
@@ -443,7 +569,7 @@ async def route_plan(
     results: list[dict | None] = [None] * len(scenes)
     for i in order:
         result = await route_scene(
-            scenes[i], remaining, approvals, dry_run=dry_run
+            scenes[i], remaining, approvals, dry_run=dry_run, run_id=run_id
         )
         if result["asset_source"] == "runway":
             remaining -= float(result["credits_cost"] or 0.0)
@@ -460,11 +586,13 @@ async def route_plan(
     if plate_count > MAX_NON_STOCK_SCENES:
         warnings.append(
             f"{plate_count} scenes need motion-plate fallbacks, above "
-            f"the render path's cap of {MAX_NON_STOCK_SCENES} non-stock "
-            "scenes (video_pipeline.py:876) — the fallbacks are still "
-            "proposed (the cap is surfaced, not applied silently), but "
-            "expect the render to need the cap raised or scenes "
-            "re-cut to stock."
+            f"the render path's cap of {MAX_NON_STOCK_SCENES} "
+            "motion-plate scenes (video_pipeline.py:876) — the cap "
+            "counts plates only, not generated visuals (local-image "
+            "/ local-video scenes are real visuals and do not count "
+            "against it). The fallbacks are still proposed (the cap "
+            "is surfaced, not applied silently), but expect the "
+            "render to need the cap raised or scenes re-cut to stock."
         )
     return [r for r in results if r is not None], warnings
 
@@ -472,7 +600,12 @@ async def route_plan(
 def plan_routing_warnings(scenes: list[Any]) -> list[str]:
     """Plan-level routing warnings derived from STORED scene rows
     (dicts or ``ShotScene`` rows): the motion-plate cap, with its
-    count. Pure — no provider calls, safe to call on every GET."""
+    count. Pure — no provider calls, safe to call on every GET.
+
+    Gate 5 cap-rule change: the cap counts motion-plate scenes
+    (plates) ONLY. A generated visual (``local-image`` /
+    ``local-video``) is a real visual, not filler, and does NOT
+    count against the 2-scene cap."""
     plate_count = sum(
         1
         for s in scenes
@@ -484,9 +617,12 @@ def plan_routing_warnings(scenes: list[Any]) -> list[str]:
     if plate_count > MAX_NON_STOCK_SCENES:
         return [
             f"{plate_count} scenes need motion-plate fallbacks, above "
-            f"the render path's cap of {MAX_NON_STOCK_SCENES} non-stock "
-            "scenes (video_pipeline.py:876) — the fallbacks are still "
-            "proposed (the cap is surfaced, not applied silently)."
+            f"the render path's cap of {MAX_NON_STOCK_SCENES} "
+            "motion-plate scenes (video_pipeline.py:876) — the cap "
+            "counts plates only, not generated visuals (local-image "
+            "/ local-video scenes do not count against it). The "
+            "fallbacks are still proposed (the cap is surfaced, not "
+            "applied silently)."
         ]
     return []
 
@@ -512,6 +648,32 @@ def apply_routing(scene_row: Any, result: dict) -> None:
         scene_row.fallback_reason = result["reason"]
     elif result["asset_status"] == "unmatched":
         scene_row.fallback_reason = result["reason"]
+
+
+async def record_local_image_event(
+    session,
+    *,
+    job_id,
+    scene_idx: int,
+    image_path: str,
+    seed: int | None,
+) -> None:
+    """Append the audit-trail row for a generated SDXL plate.
+
+    Phase 3, Gate 5: the seed is recorded in the filename AND here,
+    so a plate can be regenerated exactly. The caller's transaction
+    is NOT committed here; the caller commits.
+    """
+    await record_job_event(
+        session,
+        job_id=job_id,
+        stage="asset-router",
+        status="local-image",
+        detail=(
+            f"scene {scene_idx} local image (SDXL): {image_path} "
+            f"(seed {seed if seed is not None else 'unknown'})"
+        ),
+    )
 
 
 async def record_hero_clip_event(
