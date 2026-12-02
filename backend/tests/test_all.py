@@ -15,6 +15,9 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["ANTHROPIC_API_KEY"] = "test-key"
 os.environ["JWT_SECRET"] = "test-secret"
 os.environ["ENVIRONMENT"] = "testing"
+# Gate 1: the payments router loads only when STRIPE_SECRET_KEY is set, so the
+# payments tests below run against the live path with a dummy key.
+os.environ["STRIPE_SECRET_KEY"] = "sk_test_dummy"
 
 from main import app
 from database import Base, get_db

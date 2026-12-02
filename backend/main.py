@@ -6,7 +6,30 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from database import engine, Base
-from routes import auth, generate, payments, free, contact, admin, cms, blog
+from routes import auth, generate, free, contact, admin, cms, blog
+
+# ── Stripe is quarantined from the local path (Phase 1, Gate 1) ─────────────
+# The payments router imports `stripe` at module top level, so loading it
+# unconditionally ties every local boot to Stripe. Instead the router is
+# loaded ONLY when a real Stripe secret key is configured:
+#   * no STRIPE_SECRET_KEY (or a placeholder) -> the app still boots and
+#     serves everything except /api/payments. Local runs never need Stripe.
+#   * STRIPE_SECRET_KEY set (live site) -> the router loads exactly as
+#     before; nothing about the live code path changes.
+# A missing `stripe` package is also non-fatal: the app boots without
+# payments rather than crashing at import time.
+def _stripe_configured():
+    key = os.getenv("STRIPE_SECRET_KEY") or ""
+    return bool(key) and "your-" not in key.lower()
+
+_payments_router = None
+if _stripe_configured():
+    try:
+        from routes import payments as _payments_router
+    except ImportError:
+        print("[WARN] STRIPE_SECRET_KEY is set but the `stripe` package could not be imported — /api/payments routes disabled.")
+else:
+    print("[INFO] STRIPE_SECRET_KEY not set — /api/payments routes disabled (local mode; see docs/LOCAL_SETUP.md).")
 from routes.newsletter import router as newsletter_router
 from routes.calendar import router as calendar_router
 from routes.social_auth import router as social_auth_router
@@ -87,7 +110,8 @@ app.add_middleware(
 # Include Routes
 app.include_router(auth.router, prefix="/api/auth", tags=["Authentication"])
 app.include_router(generate.router, prefix="/api/generate", tags=["Generation"])
-app.include_router(payments.router, prefix="/api/payments", tags=["Payments"])
+if _payments_router is not None:
+    app.include_router(_payments_router.router, prefix="/api/payments", tags=["Payments"])
 app.include_router(free.router, prefix="/api/free", tags=["Public SEO Tools"])
 app.include_router(contact.router, prefix="/api/contact", tags=["Contact"])
 app.include_router(admin.router, prefix="/api/admin", tags=["Admin"])
