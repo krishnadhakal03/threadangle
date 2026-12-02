@@ -41,6 +41,7 @@ from routes.jobs import router as jobs_router
 from routes.creative import router as creative_router
 from routes.analytics import router as analytics_router
 from routes.ab_testing import router as ab_testing_router
+from routes.gpu import router as gpu_router
 
 import asyncio
 
@@ -129,6 +130,7 @@ app.include_router(jobs_router)
 app.include_router(creative_router)
 app.include_router(analytics_router)
 app.include_router(ab_testing_router)
+app.include_router(gpu_router)
 
 @app.get("/")
 async def root():
