@@ -25,8 +25,20 @@ const STATUS_STYLE = {
 
 const SOURCE_LABEL = {
   stock: 'Stock',
+  'local-image': 'Local image',
+  'local-video': 'Local video',
   'motion-plate': 'Motion plate',
   runway: 'Runway AI',
+};
+
+// Phase 3, Gate 5 — local tiers render on-device, so they cost $0.00.
+// A "Local" badge + per-scene estimated cost is shown on local scenes;
+// Runway scenes show their planned credits instead.
+const isLocalSource = (src) => src === 'local-image' || src === 'local-video';
+const estCostLabel = (scene) => {
+  if (isLocalSource(scene.asset_source)) return '$0.00';
+  if (scene.asset_source === 'runway' && scene.credits_cost != null) return `${scene.credits_cost} cr`;
+  return null;
 };
 
 function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFallback }) {
@@ -101,12 +113,20 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
               Approved
             </span>
           )}
+          {isLocalSource(scene.asset_source) && (
+            <span className="text-[11px] font-semibold text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-full px-2 py-0.5">
+              Local · $0.00
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <span className={`text-[11px] font-semibold border rounded-full px-2 py-1 ${statusCls}`}>
             {scene.asset_source ? `${SOURCE_LABEL[scene.asset_source] || scene.asset_source} · ` : ''}
             {scene.asset_status}
           </span>
+          {estCostLabel(scene) && !isLocalSource(scene.asset_source) && (
+            <span className="text-[11px] font-mono text-[#8B97B3]">est. {estCostLabel(scene)}</span>
+          )}
           {scene.visual_score != null && (
             <span className="text-[11px] font-mono text-[#8B97B3]">visual {scene.visual_score}/10</span>
           )}
@@ -176,6 +196,8 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
             className="w-full bg-[#0D1117] border border-[#30363D] rounded-lg px-3 py-2 text-[#E6EDF3] text-sm outline-none"
           >
             <option value="stock">Stock</option>
+            <option value="local-image">Local image (SDXL)</option>
+            <option value="local-video">Local video (Wan)</option>
             <option value="motion-plate">Motion plate</option>
             <option value="runway">Runway AI</option>
           </select>
@@ -243,6 +265,11 @@ export default function ShotPlanScenes({ shotPlanId, onPlanChange }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // Phase 3, Gate 5 — scene-mode toggle: which scenes render
+  // locally (on-device SDXL/Wan, $0.00) vs in the cloud (Runway).
+  // Stock / motion-plate scenes are neither, so they show under
+  // "All" only.
+  const [modeFilter, setModeFilter] = useState('all');
 
   const load = useCallback(async () => {
     if (!shotPlanId) return;
@@ -303,19 +330,59 @@ export default function ShotPlanScenes({ shotPlanId, onPlanChange }) {
   const blocking = (plan.scenes || []).filter((s) =>
     s.asset_status === 'unmatched' || s.asset_status === 'fallback-proposed',
   );
+  const scenes = plan.scenes || [];
+  const localCount = scenes.filter((s) => isLocalSource(s.asset_source)).length;
+  const cloudCount = scenes.filter((s) => s.asset_source === 'runway').length;
+  const visibleScenes = scenes.filter((s) =>
+    modeFilter === 'local'
+      ? isLocalSource(s.asset_source)
+      : modeFilter === 'cloud'
+        ? s.asset_source === 'runway'
+        : true,
+  );
+  const modeBtn = (mode, label, count) => (
+    <button
+      key={mode}
+      onClick={() => setModeFilter(mode)}
+      disabled={busy}
+      className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+        modeFilter === mode
+          ? 'bg-[#1F6FEB] border-[#1F6FEB] text-white'
+          : 'bg-[#161B22] border-[#30363D] text-[#C9D1D9] hover:border-[#484F58]'
+      } disabled:opacity-40`}
+    >
+      {label} ({count})
+    </button>
+  );
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-widest">Scene mode</span>
+        {modeBtn('all', 'All scenes', scenes.length)}
+        {modeBtn('local', 'Local (on-device)', localCount)}
+        {modeBtn('cloud', 'Cloud (Runway)', cloudCount)}
+        <span className="text-[11px] text-[#8B97B3]">
+          {modeFilter === 'local'
+            ? 'Local scenes render on the laptop GPU — $0.00 each.'
+            : modeFilter === 'cloud'
+              ? 'Cloud scenes render via Runway — see per-scene credits.'
+              : 'Local = on-device SDXL/Wan ($0.00) · Cloud = Runway (credits).'}
+        </span>
+      </div>
       {blocking.length > 0 && (
         <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
           {blocking.length} scene{blocking.length !== 1 ? 's' : ''} still need{blocking.length === 1 ? 's' : ''} an asset decision before this plan can be approved.
         </p>
       )}
-      {(plan.scenes || []).map((scene, i) => (
+      {visibleScenes.length === 0 && scenes.length > 0 && (
+        <p className="text-xs text-[#8B97B3]">No {modeFilter === 'local' ? 'local' : 'cloud'} scenes in this plan.</p>
+      )}
+      {visibleScenes.map((scene) => (
         <SceneCard
           key={scene.id}
           scene={scene}
-          isFirst={i === 0}
-          isLast={i === (plan.scenes || []).length - 1}
+          isFirst={scene === scenes[0]}
+          isLast={scene === scenes[scenes.length - 1]}
           busy={busy}
           onSave={saveScene}
           onMove={moveScene}
