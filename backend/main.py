@@ -38,6 +38,7 @@ from routes.advanced_video import router as advanced_video_router
 from routes.voice_gen import router as voice_gen_router
 from routes.batch_generation import router as batch_router
 from routes.jobs import router as jobs_router
+from routes.creative import router as creative_router
 from routes.analytics import router as analytics_router
 from routes.ab_testing import router as ab_testing_router
 
@@ -125,6 +126,7 @@ app.include_router(advanced_video_router)
 app.include_router(voice_gen_router)
 app.include_router(batch_router)
 app.include_router(jobs_router)
+app.include_router(creative_router)
 app.include_router(analytics_router)
 app.include_router(ab_testing_router)
 
