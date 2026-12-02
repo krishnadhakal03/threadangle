@@ -214,3 +214,75 @@ def test_snapshot_is_cached_within_ttl():
     ):
         second = gpu_capability.get_gpu_capability()
     assert second == first
+
+
+# ── Gate 3 — whisper_device() ─────────────────────────────────────────────
+
+def _fake_capability(*, cuda: bool) -> dict:
+    """A capability snapshot shaped like get_gpu_capability()'s."""
+    return {
+        "available": cuda,
+        "reason": "" if cuda else "no GPU: nvidia-smi not found on PATH",
+        "enabled_mode": "auto",
+        "health": "ok" if cuda else "no-gpu",
+        "gpu_model": (
+            "NVIDIA GeForce RTX 5070 Laptop GPU" if cuda else None
+        ),
+        "vram_total_mb": 8188 if cuda else None,
+        "vram_free_mb": 7900 if cuda else None,
+        "driver_version": "621.47" if cuda else None,
+        "torch_version": "2.9.1+cu128" if cuda else None,
+        "torch_cuda_available": cuda,
+        "nvenc_available": cuda,
+        "ffmpeg_available": True,
+        "ram_total_mb": 16384,
+        "ram_available_mb": 12000,
+        "cpu_count": 16,
+        "platform": "Windows",
+        "gpu_max_vram_mb": 7168,
+        "gpu_headroom_mb": 800,
+    }
+
+
+def test_whisper_device_cuda_when_available(monkeypatch):
+    """Mocked CUDA snapshot -> "cuda" + a reason naming the GPU."""
+    monkeypatch.setattr(
+        gpu_capability,
+        "get_gpu_capability",
+        lambda **kwargs: _fake_capability(cuda=True),
+    )
+    result = gpu_capability.whisper_device()
+    assert result["device"] == "cuda"
+    assert "RTX 5070" in result["reason"]
+
+
+def test_whisper_device_cpu_when_no_gpu(monkeypatch):
+    """No-GPU snapshot -> "cpu" + a reason; never raises."""
+    monkeypatch.setattr(
+        gpu_capability,
+        "get_gpu_capability",
+        lambda **kwargs: _fake_capability(cuda=False),
+    )
+    result = gpu_capability.whisper_device()
+    assert result["device"] == "cpu"
+    assert result["reason"], "the cpu answer must name why"
+
+
+def test_whisper_device_cpu_when_disabled_even_with_gpu(monkeypatch):
+    """LOCAL_GPU_ENABLED=off -> "cpu" even with a GPU present."""
+    monkeypatch.setenv("LOCAL_GPU_ENABLED", "off")
+    monkeypatch.setattr(
+        gpu_capability,
+        "get_gpu_capability",
+        lambda **kwargs: _fake_capability(cuda=True),
+    )
+    result = gpu_capability.whisper_device()
+    assert result["device"] == "cpu"
+    assert "off" in result["reason"]
+
+
+def test_whisper_device_real_vm_is_cpu():
+    """This VM (no GPU, no torch): the real probe says "cpu"."""
+    result = gpu_capability.whisper_device()
+    assert result["device"] == "cpu"
+    assert result["reason"]

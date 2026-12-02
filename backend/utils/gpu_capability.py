@@ -386,6 +386,37 @@ def clear_capability_cache() -> None:
     _cache_at = 0.0
 
 
+def whisper_device() -> dict:
+    """Device faster-whisper should use (Gate 3).
+
+    The caption code asks this ONE question instead of re-probing::
+
+        {"device": "cuda" | "cpu", "reason": str}
+
+    ``"cuda"`` when CUDA is available AND ``LOCAL_GPU_ENABLED`` is not
+    ``"off"``; otherwise ``"cpu"`` with the reason (GPU absent, torch
+    without CUDA, or disabled by configuration). Never raises — a
+    GPU-less machine returns ``"cpu"``. ``LOCAL_GPU_ENABLED=on`` with
+    no CUDA also returns ``"cpu"`` here (the loud failure for ``on``
+    lives in the benchmark harness, not in the caption path, which
+    must always degrade to CPU timings).
+    """
+    mode = local_gpu_enabled()
+    if mode == "off":
+        return {
+            "device": "cpu",
+            "reason": "LOCAL_GPU_ENABLED=off (GPU disabled by configuration)",
+        }
+    cap = get_gpu_capability()
+    if cap.get("torch_cuda_available"):
+        model = cap.get("gpu_model") or "CUDA GPU"
+        return {"device": "cuda", "reason": f"CUDA available: {model}"}
+    return {
+        "device": "cpu",
+        "reason": cap.get("reason") or "no CUDA GPU available",
+    }
+
+
 def get_capability_json(*, force_refresh: bool = False) -> str:
     """The capability snapshot as a JSON string (for logs / scripts)."""
     return json.dumps(
