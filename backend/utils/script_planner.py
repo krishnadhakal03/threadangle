@@ -30,12 +30,9 @@ import os
 import re
 from pathlib import Path
 
+from utils import tts_calibration
 from utils.hook_engine import anthropic_cost_usd
-from utils.tts_calibration import (
-    WPM_MEDIAN,
-    estimate_seconds,
-    get_calibration,
-)
+from utils.tts_calibration import estimate_seconds, get_calibration
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +146,7 @@ RULES:
 - The payoff beat reveals the result — hold the number/outcome until this beat. Never reveal it earlier.
 - The loop beat ends with a dare ("Try it now…", "Comment your number…") so the video loops.
 - Never invent a study, a percentage, or a medical claim. If the seed gives no number, write no number.
-- Total spoken words should fit ~{target_seconds} seconds at {WPM_MEDIAN:.0f} words per minute (about {round(target_seconds * WPM_MEDIAN / 60)} words total)."""
+- Total spoken words should fit ~{target_seconds} seconds at {tts_calibration.WPM_MEDIAN:.0f} words per minute (about {round(target_seconds * tts_calibration.WPM_MEDIAN / 60)} words total)."""
 
 
 def parse_script_response(text: str, format_cfg: dict) -> list[dict]:
@@ -332,7 +329,7 @@ def _trim_text_to_seconds(text: str, target_seconds: float) -> tuple[str, int]:
     never below 4 words. Returns (new text, words removed)."""
     from utils.tts_calibration import count_words
 
-    target_words = max(4, int(target_seconds * WPM_MEDIAN / 60))
+    target_words = max(4, int(target_seconds * tts_calibration.WPM_MEDIAN / 60))
     words = count_words(text)
     if words <= target_words:
         return text, 0
