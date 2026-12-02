@@ -58,6 +58,81 @@ there is "available: False with a reason", never an exception.
 Router order once all tiers land: stock → local-image → local-video
 → motion-plate → cloud-hero. (Gate 1 changes no routing.)
 
+## Gate 5 — §SDXL-decision: diffusers direct (not a ComfyUI API worker)
+
+**Decision (written Dec 2, 2026, before any Gate 5 code): use
+diffusers directly in `backend/utils/local_image.py`. No ComfyUI
+server, no second process, no workflow JSON.**
+
+**Why — maintainability, not fashion:**
+
+1. **One stack, one venv.** diffusers 0.43.0 + torch 2.9.1+cu128
+   are already pinned in `backend/requirements-gpu.txt` (Gate 1)
+   for the SDXL/Wan tiers. ComfyUI would add a second runtime to
+   install, pin, start, health-check, and keep alive on the laptop
+   — a server lifecycle (port, process supervision, queue) for a
+   job that is a single function call.
+2. **The job needs no ComfyUI-only node.** Gate 5 is plain
+   text-to-image: 1024×1024, 20 steps, seeded, one image at a
+   time. No ControlNet, LoRA, IP-Adapter, or custom node is in
+   scope. ComfyUI's advantage — node-graph composability — buys
+   nothing here, and its cost (workflow JSON drift, node-version
+   pinning) is paid on every later change.
+3. **The public seam is the same either way, so the decision is
+   reversible for the price of one module.**
+   `local_image.py` takes (prompt, negative prompt, size, steps,
+   seed) and returns a file path. The Asset Router, the render
+   worker, and the tests only ever see that seam. If a later gate
+   finds a concrete ComfyUI-only need, the swap is contained in
+   this one file.
+4. **One GPU lifecycle, not two.** The backend already owns it:
+   `gpu_scheduler` (`Semaphore(1)`, VRAM budget, OOM ladder),
+   `gpu_capability`, `model_registry`. A ComfyUI worker would
+   duplicate the queue and VRAM accounting in a second process,
+   and a failure would split across two logs (backend + ComfyUI
+   server) instead of one.
+5. **Failure modes stay in-process and visible.** A diffusers
+   exception is caught by the router and falls back to the
+   motion-plate proposal with the reason recorded; a ComfyUI
+   failure could equally be a dead server, a timed-out HTTP call,
+   or a workflow error — three more ways to be down, none of
+   which the router can distinguish.
+
+**Reconsider trigger (recorded, not assumed):** ComfyUI is
+revisited only if a later gate needs a node the diffusers
+pipeline lacks — e.g. a ControlNet / IP-Adapter workflow for a
+hero style, or the Gate 8 Wan note finding the diffusers Wan
+path unusable on 8 GB VRAM while the ComfyUI path works. "The
+laptop plan used ComfyUI for Wan" is not, by itself, a reason
+to use it for SDXL.
+
+**Implementation shape (the seam, decided here):**
+
+- Lazy load — never at import; the backend boots with no model
+  and no diffusers installed.
+- Official fp16 single-file weights
+  (`sd_xl_base_1.0.safetensors`, 6.94 GB, allowlist file only —
+  never the full ~35 GB repo); `local_files_only=True`, never a
+  silent download.
+- fp8 layerwise casting (`torch.float8_e4m3fn`) attempted on the
+  UNet, with fp16 compute under autocast; if the cast is
+  unavailable it logs and continues fp16 — the cast must never
+  fail a generation.
+- VAE slicing on; `enable_model_cpu_offload()` when VRAM is
+  tight (the OMEN's 8 GB card — the default path there), plain
+  `.to("cuda")` only when the card reports more headroom. CUDA
+  OOM retries once with offload enabled, then raises (the router
+  falls back to the motion-plate proposal).
+- Seed is deterministic from prompt + scene idx (sha256 → int),
+  so the same scene regenerates the same seed; the seed is
+  recorded in the filename (`sdxl_<idx>_<seed>.png`) AND in
+  `job_events`, so a plate can be regenerated exactly.
+- **Determinism is same-machine only** (same GPU, driver, and
+  diffusers build). An identical file hash across different
+  hardware/drivers is NOT promised — the laptop acceptance check
+  is same prompt + same seed → identical hash on the same
+  machine.
+
 ## Fallbacks (the explicit-fallback rule)
 
 Every GPU tier degrades to the current CPU/stock path when the GPU
