@@ -56,6 +56,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from utils.cost import record_job_event
 from utils.video_pipeline import _search_pexels_video, _search_pixabay_video
 from utils.visual_scoring import MODEL_CREDITS, score_scene_heuristic, select_runway_model
 
@@ -511,3 +512,35 @@ def apply_routing(scene_row: Any, result: dict) -> None:
         scene_row.fallback_reason = result["reason"]
     elif result["asset_status"] == "unmatched":
         scene_row.fallback_reason = result["reason"]
+
+
+async def record_hero_clip_event(
+    session,
+    *,
+    job_id,
+    scene_idx: int,
+    clip_path: str,
+    credits: float,
+) -> None:
+    """Append the audit-trail row for a downloaded Runway hero clip.
+
+    Phase 3, Gate 2: the hero clip is generated at render time (the
+    router never sees the downloaded file — it only decides the tier),
+    so the render worker calls this right after each download. The
+    event names the scene, the file that came from Runway, and the
+    credits it burned, so the audit trail shows which clip is a
+    Runway clip. The caller's transaction is NOT committed here; the
+    caller commits. No tier-order change: the hero path stays
+    approval-gated and budget-checked by :func:`route_scene` /
+    :func:`route_plan` above.
+    """
+    await record_job_event(
+        session,
+        job_id=job_id,
+        stage="shot-plan-render",
+        status="hero-clip",
+        detail=(
+            f"scene {scene_idx} hero clip from Runway: {clip_path} "
+            f"({float(credits or 0.0):.2f} credits)"
+        ),
+    )
