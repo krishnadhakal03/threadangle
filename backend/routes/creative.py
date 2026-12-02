@@ -31,6 +31,18 @@ Gate 4 endpoints — the editable Shot Plan (tables + API):
                                        — approved plan → BatchJob (idempotent)
   GET  /api/creative/shot-plan/{id}/status — plan + render-job status
 
+Gate 5 endpoints — the Asset Router (explicit-fallback rule, enforced):
+  POST /api/creative/shot-plan/{id}/route
+                                       — re-run routing over a plan's scenes
+                                        after edits (stock → motion-plate
+                                        fallback → approval-gated Runway hero)
+  POST /api/creative/plan also routes every directed scene when the
+  Shot Plan draft is persisted (Gate 5 wiring): scenes are created
+  already routed (matched / fallback-proposed), never left
+  "unmatched" with a silent substitution. A fallback-proposed scene
+  has asset_ref None until the user approves it or edits in a real
+  asset; render stays blocked until then.
+
 All endpoints sit behind ``require_full_access_user`` (the same beta
 gate ``routes/generate.py`` uses). The Claude-backed endpoint carries
 a slowapi rate limit, following the ``routes/free.py`` limiter
@@ -58,6 +70,7 @@ import importlib
 import json
 import logging
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from slowapi import Limiter
@@ -70,7 +83,17 @@ from auth import require_full_access_user
 from database import get_db
 from models import BatchJob, Generation, HookSet, ShotPlan, ShotScene, User
 from utils.batch_queue import create_batch_row, find_batch_by_idempotency_key
-from utils.cost import is_dry_run_enabled, record_costs, record_job_event
+from utils.asset_router import (
+    apply_routing,
+    plan_routing_warnings,
+    route_plan,
+)
+from utils.cost import (
+    is_dry_run_enabled,
+    record_costs,
+    record_job_event,
+    runway_cost_usd,
+)
 from utils.hook_engine import (
     MAX_TOPIC_LENGTH,
     HookGenerationError,
@@ -759,6 +782,45 @@ async def create_evidence(
     return {"evidence": direct_evidence(claims, sources)}
 
 
+def _parse_routing_options(payload: dict) -> tuple[float, Any]:
+    """Validate the Asset Router options on a /plan or /route body.
+
+    ``budget_credits`` (float >= 0, default 0.0) is the Runway credit
+    budget the router may commit to hero scenes; ``hero_scenes``
+    (list of scene idx, default none) / ``hero`` (true = all scenes)
+    marks the scenes the user approved for Runway-hero use. Hero is
+    never selected without BOTH a budget and an approval — a missing
+    option is a 400 only when it is present but malformed, never a
+    silent default to hero.
+    """
+    budget_raw = payload.get("budget_credits", 0.0)
+    if isinstance(budget_raw, bool) or not isinstance(
+        budget_raw, (int, float)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="budget_credits must be a number",
+        )
+    budget = float(budget_raw)
+    if budget < 0:
+        raise HTTPException(
+            status_code=400, detail="budget_credits cannot be negative"
+        )
+    if payload.get("hero") is True:
+        return budget, {"hero": True}
+    hero_scenes = payload.get("hero_scenes")
+    if hero_scenes is None:
+        return budget, None
+    if not isinstance(hero_scenes, list) or any(
+        isinstance(i, bool) or not isinstance(i, int) for i in hero_scenes
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="hero_scenes must be a list of scene indexes",
+        )
+    return budget, set(hero_scenes)
+
+
 @router.post("/plan")
 @limiter.limit(PLAN_RATE_LIMIT)
 async def create_plan(
@@ -785,7 +847,10 @@ async def create_plan(
     scenes + continuity notes, evidence, and the Shot Plan draft
     (``story_json`` / ``evidence_json`` — Gate 4 PERSISTS the draft
     to the shot_plans / shot_scenes tables, so GET /shot-plan/{id}
-    returns it; ``shot_plan_id`` is in the response).
+    returns it; ``shot_plan_id`` is in the response). Gate 5 routes
+    every directed scene before persisting (``routing_warnings`` in
+    the response): scenes are stored matched or fallback-proposed,
+    never silently substituted.
     """
     topic = _validate_topic(payload)
     format_name = str(payload.get("format") or DEFAULT_FORMAT).strip()
@@ -812,6 +877,10 @@ async def create_plan(
     if script_seed is not None:
         script_seed = str(script_seed)
     sources = _validate_sources(payload)
+    # Gate 5: validate the router options BEFORE any Claude call is
+    # spent — a malformed budget / hero list is a 400, not a wasted
+    # chain run.
+    routing_budget, routing_approvals = _parse_routing_options(payload)
 
     dry_run = bool(payload.get("dry_run")) or is_dry_run_enabled()
 
@@ -920,6 +989,24 @@ async def create_plan(
     )
     evidence = direct_evidence(story.get("claims") or [], sources)
 
+    # ── Gate 5: route every directed scene ───────────────────────────
+    # Routing runs BEFORE the draft is persisted, so scenes are
+    # created already routed (matched / fallback-proposed) — never
+    # left "unmatched" with a silent substitution. Dry-run routing
+    # spends $0 and makes no provider call (no stock search, no
+    # hero); live routing searches stock and may select an approved
+    # hero scene within the stated budget.
+    routing_results, routing_warnings = await route_plan(
+        shot_plan["scenes"],
+        budget=routing_budget,
+        approvals=routing_approvals,
+        dry_run=dry_run,
+    )
+    routing_by_idx = {
+        int(scene.get("idx", 0)): result
+        for scene, result in zip(shot_plan["scenes"], routing_results)
+    }
+
     # ── Ledger (live only): one Generation anchor, one row per call ──
     generation_id: int | None = None
     if not dry_run:
@@ -953,9 +1040,10 @@ async def create_plan(
     # The draft is stored (story_json / evidence_json on the row, one
     # ShotScene per directed scene) in the SAME commit as the ledger
     # rows, so a chain run never returns a plan id it did not store.
-    # Scenes start asset_status="unmatched" — no asset has been
-    # resolved yet; the Asset Router (Gate 5) resolves them, and the
-    # plan cannot be approved until it has.
+    # Gate 5: the scenes are created already routed (``routing``) —
+    # matched with a real asset_ref, or fallback-proposed with its
+    # reason and asset_ref None. Nothing is left "unmatched" with a
+    # silent substitution.
     shot_plan_row = await _persist_shot_plan(
         db,
         user_id=current_user.id,
@@ -971,7 +1059,45 @@ async def create_plan(
         evidence=evidence,
         directed_scenes=shot_plan["scenes"],
         planned_duration_s=float(script_plan["total_seconds"]),
+        routing=routing_by_idx,
     )
+    # ── Gate 5: record the routing decisions ──────────────────────
+    # Every fallback proposal gets a job_events row (the audit trail
+    # for the explicit-fallback rule); every hero selection is
+    # ledgered as a planned Runway cost against the Generation anchor
+    # (actuals land at render, Gate 6 — the cost.py rollup treats a
+    # planned-only row as "not yet known", never as spent). Dry-run
+    # plans have no Generation anchor, so there is nothing to ledger.
+    persisted_scenes = await _load_plan_scenes(db, shot_plan_row.id)
+    for scene_row in persisted_scenes:
+        result = routing_by_idx.get(int(scene_row.idx))
+        if result is None:
+            continue
+        if result["asset_status"] == "fallback-proposed":
+            await record_job_event(
+                db,
+                job_id=shot_plan_row.id,
+                stage="asset-router",
+                status="fallback-proposed",
+                detail=(
+                    f"scene {scene_row.id} (idx {scene_row.idx}) "
+                    f"fallback proposed: {result['reason']}"
+                ),
+            )
+        elif result["asset_source"] == "runway" and not dry_run:
+            await record_costs(
+                db,
+                generation=generation,
+                provider="runway",
+                resource=(
+                    f"asset-router: hero scene {scene_row.idx} "
+                    f"({result['runway_model']})"
+                ),
+                credits_planned=float(result["credits_cost"] or 0.0),
+                cost_usd_planned=runway_cost_usd(
+                    float(result["credits_cost"] or 0.0)
+                ),
+            )
     await db.commit()
 
     return {
@@ -992,6 +1118,7 @@ async def create_plan(
         "shot_plan_id": shot_plan_row.id,
         "dry_run": dry_run,
         "generation_id": generation_id,
+        "routing_warnings": routing_warnings,
     }
 
 
@@ -1005,9 +1132,10 @@ async def create_plan(
 # returns 400 listing the blocking scenes unless EVERY scene has
 # asset_status != "unmatched" AND != "fallback-proposed" — i.e. every
 # fallback is approved or the scene was edited to a matched asset.
-# The Asset Router that PROPOSES fallbacks is Gate 5; this gate
-# implements the approval endpoint and the state transition, and a
-# scene can reach "fallback-proposed" via a direct write for now.
+# The Asset Router that PROPOSES fallbacks is Gate 5 (utils/
+# asset_router.py, wired into POST /plan and POST .../route); this
+# gate implements the approval endpoint and the state transition, and
+# a scene can reach "fallback-proposed" via a direct write for now.
 #
 # Render (closes the Phase 1 idempotency gap for the new flow): the
 # plan must be status "approved" AND the request must carry an
@@ -1056,7 +1184,11 @@ def _scene_response(scene: ShotScene) -> dict:
 
 
 def _shot_plan_response(plan: ShotPlan, scenes: list[ShotScene]) -> dict:
-    """Public shape of a ShotPlan row + its scenes (ordered by idx)."""
+    """Public shape of a ShotPlan row + its scenes (ordered by idx).
+
+    ``routing_warnings`` is derived from the stored scenes (the
+    motion-plate cap, Gate 5) — pure, no provider calls.
+    """
     return {
         "id": plan.id,
         "generation_id": plan.generation_id,
@@ -1069,6 +1201,7 @@ def _shot_plan_response(plan: ShotPlan, scenes: list[ShotScene]) -> dict:
         "evidence_json": json.loads(plan.evidence_json or "null"),
         "planned_duration_s": plan.planned_duration_s,
         "measured_duration_s": plan.measured_duration_s,
+        "routing_warnings": plan_routing_warnings(scenes),
         "created_at": (
             plan.created_at.isoformat()
             if plan.created_at is not None
@@ -1156,12 +1289,17 @@ async def _persist_shot_plan(
     evidence: list,
     directed_scenes: list[dict],
     planned_duration_s: float,
+    routing: dict[int, dict] | None = None,
 ) -> ShotPlan:
     """Store a Gate 3 chain run as a draft Shot Plan + its scenes.
     Adds the rows and flushes; the caller commits (the /plan endpoint
     commits ledger rows + plan rows together, so a chain run never
-    returns a plan id it did not store). Scenes start
-    asset_status="unmatched" — Gate 5's router resolves them."""
+    returns a plan id it did not store). When ``routing`` is given
+    (Gate 5: ``{scene idx: route_scene() result}``), scenes are
+    created already routed — matched with a real ``asset_ref``, or
+    fallback-proposed with its reason and ``asset_ref`` None. Without
+    it (the Gate 4 unit tests), scenes start ``asset_status=
+    "unmatched"`` as before."""
     plan = ShotPlan(
         id=str(uuid.uuid4()),
         generation_id=generation_id,
@@ -1178,6 +1316,7 @@ async def _persist_shot_plan(
     db.add(plan)
     await db.flush()  # id needed for the scene FKs
     for scene in directed_scenes or []:
+        routed = (routing or {}).get(int(scene.get("idx", 0)))
         db.add(
             ShotScene(
                 shot_plan_id=plan.id,
@@ -1190,12 +1329,27 @@ async def _persist_shot_plan(
                 visual_description=scene.get("visual_description"),
                 keywords=json.dumps(list(scene.get("keywords") or [])),
                 energy=scene.get("energy"),
-                asset_source=None,
-                asset_ref=None,
-                asset_status="unmatched",
-                fallback_reason=None,
-                visual_score=scene.get("visual_score"),
-                credits_cost=float(scene.get("credits_cost") or 0.0),
+                asset_source=routed["asset_source"] if routed else None,
+                asset_ref=routed["asset_ref"] if routed else None,
+                asset_status=(
+                    routed["asset_status"] if routed else "unmatched"
+                ),
+                fallback_reason=(
+                    routed["reason"]
+                    if routed
+                    and routed["asset_status"] == "fallback-proposed"
+                    else None
+                ),
+                visual_score=(
+                    routed["visual_score"]
+                    if routed
+                    else scene.get("visual_score")
+                ),
+                credits_cost=(
+                    float(routed["credits_cost"])
+                    if routed
+                    else float(scene.get("credits_cost") or 0.0)
+                ),
                 approved=False,
                 user_edited=False,
             )
@@ -1214,6 +1368,111 @@ async def get_shot_plan(
     plan = await _load_shot_plan(db, plan_id, current_user.id)
     scenes = await _load_plan_scenes(db, plan.id)
     return _shot_plan_response(plan, scenes)
+
+
+@router.post("/shot-plan/{plan_id}/route")
+async def route_shot_plan(
+    plan_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Re-run the Asset Router (Gate 5) over a plan's scenes — the
+    re-route after an edit.
+
+    Body: ``{"budget_credits": float, "hero_scenes": [idx, ...],
+    "hero": bool, "dry_run": bool}`` — the same router options as
+    POST /plan. Dry-run (explicit, or the ``VIDEO_GENERATION_DRY_RUN``
+    env brake) spends $0: no stock search, no hero selection.
+
+    Scenes the user has already settled are NEVER re-routed: a scene
+    that is ``matched`` with a real ``asset_ref`` keeps the user's
+    asset, and a ``fallback-approved`` scene keeps the user's approved
+    fallback. Everything else (``unmatched``, ``fallback-proposed``,
+    ``failed``) is routed again — a previously proposed fallback can
+    now match stock (its ``fallback_reason`` is kept as history), or
+    be proposed again. A plan mid-render cannot be re-routed.
+
+    Every NEW fallback proposal is recorded in ``job_events``
+    (stage ``asset-router``); every hero selection is ledgered as a
+    planned Runway cost via ``record_costs()`` against the plan's
+    Generation anchor when one exists (dry-run plans have none, so
+    there is nothing to ledger). Response: the plan + a ``routing``
+    summary (routed / skipped scene ids, warnings).
+    """
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    budget, approvals = _parse_routing_options(payload)
+    dry_run = bool(payload.get("dry_run")) or is_dry_run_enabled()
+    scenes = await _load_plan_scenes(db, plan.id)
+
+    def _settled(scene: ShotScene) -> bool:
+        # The user's asset stands; an approved fallback stands.
+        if scene.asset_status == "fallback-approved":
+            return True
+        return scene.asset_status == "matched" and bool(scene.asset_ref)
+
+    routable = [s for s in scenes if not _settled(s)]
+    skipped_ids = [s.id for s in scenes if _settled(s)]
+    before = {s.id: (s.asset_status, s.fallback_reason) for s in routable}
+    results, _ = await route_plan(
+        routable, budget=budget, approvals=approvals, dry_run=dry_run
+    )
+    generation = None
+    if plan.generation_id is not None:
+        gen_result = await db.execute(
+            select(Generation).where(Generation.id == plan.generation_id)
+        )
+        generation = gen_result.scalar_one_or_none()
+    routed_ids: list[int] = []
+    for scene_row, result in zip(routable, results):
+        apply_routing(scene_row, result)
+        routed_ids.append(scene_row.id)
+        if result["asset_status"] == "fallback-proposed" and (
+            before[scene_row.id][0] != "fallback-proposed"
+            or before[scene_row.id][1] != result["reason"]
+        ):
+            await record_job_event(
+                db,
+                job_id=plan.id,
+                stage="asset-router",
+                status="fallback-proposed",
+                detail=(
+                    f"scene {scene_row.id} (idx {scene_row.idx}) "
+                    f"fallback proposed: {result['reason']}"
+                ),
+            )
+        elif (
+            result["asset_source"] == "runway"
+            and generation is not None
+            and not dry_run
+        ):
+            await record_costs(
+                db,
+                generation=generation,
+                provider="runway",
+                resource=(
+                    f"asset-router: hero scene {scene_row.idx} "
+                    f"({result['runway_model']})"
+                ),
+                credits_planned=float(result["credits_cost"] or 0.0),
+                cost_usd_planned=runway_cost_usd(
+                    float(result["credits_cost"] or 0.0)
+                ),
+            )
+    await db.commit()
+    scenes = await _load_plan_scenes(db, plan.id)
+    response = _shot_plan_response(plan, scenes)
+    response["routing"] = {
+        "routed_scene_ids": routed_ids,
+        "skipped_scene_ids": skipped_ids,
+        "warnings": response["routing_warnings"],
+    }
+    return response
 
 
 @router.put("/shot-plan/{plan_id}")

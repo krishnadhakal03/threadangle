@@ -731,7 +731,10 @@ def test_unauthenticated_is_401(scratch_db):
 def test_plan_persists_draft_to_shot_plan_tables(scratch_db, monkeypatch):
     """Gate 3 returned the draft in the response only; Gate 4 stores
     it — GET shot-plan/{id} returns the stored story_json /
-    evidence_json and the directed scenes (all unmatched)."""
+    evidence_json and the directed scenes. Gate 5 routes the scenes
+    at creation: a dry-run plan makes no provider call, so every
+    scene is fallback-proposed (motion-plate, asset_ref None, reason
+    recorded) — never left "unmatched" with a silent substitution."""
     override_get_db, session_factory, owner_id, _ = scratch_db
     monkeypatch.setenv("VIDEO_GENERATION_DRY_RUN", "1")
     app = _make_app(override_get_db, owner_id)
@@ -768,7 +771,18 @@ def test_plan_persists_draft_to_shot_plan_tables(scratch_db, monkeypatch):
             body["shot_plan"]["scenes"][0]["source_text"]
         )
         assert stored["scenes"][0]["visual_score"] == 10
+        # Gate 5: dry-run routing proposes exactly one fallback per
+        # scene (motion-plate, no ref until the user approves it).
         assert all(
-            s["asset_status"] == "unmatched" for s in stored["scenes"]
+            s["asset_status"] == "fallback-proposed"
+            for s in stored["scenes"]
+        )
+        assert all(
+            s["asset_source"] == "motion-plate" for s in stored["scenes"]
+        )
+        assert all(s["asset_ref"] is None for s in stored["scenes"])
+        assert all(s["fallback_reason"] for s in stored["scenes"])
+        assert all(
+            "dry-run" in s["fallback_reason"] for s in stored["scenes"]
         )
         assert all(s["approved"] is False for s in stored["scenes"])
