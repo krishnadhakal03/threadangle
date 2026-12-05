@@ -49,3 +49,6 @@ backups/
 worldcup/output/*
 !worldcup/output/.gitkeep
 worldcup/cache/
+
+# Office lock/temp files
+~$*

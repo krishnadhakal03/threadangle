@@ -1,0 +1,13 @@
+node_modules/
+venv/
+.venv/
+__pycache__/
+assets/
+worldcup/output/
+worldcup/cache/
+launch_assets/
+*.pdf
+*.docx
+BATCH_*.md
+CRITICAL_BUG_*.md
+AUTO_POST*.md
