@@ -44,3 +44,8 @@ Thumbs.db
 
 # Local DB backups (Gate 3) — never commit database copies.
 backups/
+
+# worldcup pipeline outputs
+worldcup/output/*
+!worldcup/output/.gitkeep
+worldcup/cache/

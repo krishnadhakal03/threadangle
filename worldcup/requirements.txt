@@ -1,0 +1,9 @@
+# worldcup/ MP4 pipeline (build_wc.py) — install into backend\venv
+httpx>=0.26
+playwright>=1.45
+python-dotenv>=1.0
+requests>=2.31
+numpy>=1.26
+pillow>=10.0
+gTTS>=2.5
+# ffmpeg + ffprobe must be on PATH (winget install Gyan.FFmpeg)

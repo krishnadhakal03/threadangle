@@ -6,7 +6,8 @@ Resolution order:
   2. Wikipedia REST API thumbnail — exact player name
   3. Wikipedia REST API thumbnail — "{name} (footballer)"
   4. Wikipedia search API — first hit for "{name} footballer"
-  5. Styled initials circle with gold border (always works)
+  5. TheSportsDB API — strCutout / strThumb field
+  6. Returns None — caller renders typographic fallback
 
 All photos cached to worldcup/data/cache/photos/ as PNG files.
 A sentinel file (.miss) is written when no photo exists to avoid
@@ -42,6 +43,7 @@ _WIKI_TITLE_MAP: dict[str, str] = {
     "lamine yamal":      "Lamine Yamal",
     "jamal musiala":     "Jamal Musiala",
     "florian wirtz":     "Florian Wirtz",
+    "endrick":           "Endrick (footballer)",
 }
 
 
@@ -186,28 +188,62 @@ def _wiki_photo(player_name: str) -> Optional[Image.Image]:
     return None
 
 
+# ── TheSportsDB fallback ────────────────────────────────────────────────────────
+
+def _sportsdb_photo(player_name: str) -> Optional[Image.Image]:
+    """
+    Try TheSportsDB free API for a player photo.
+    Uses strCutout (transparent PNG) if available, then strThumb.
+    Returns a square-cropped RGBA Image or None.
+    """
+    try:
+        r = requests.get(
+            "https://www.thesportsdb.com/api/v1/json/3/searchplayers.php",
+            params={"p": player_name},
+            headers=_UA,
+            timeout=8,
+        )
+        r.raise_for_status()
+        players = r.json().get("player") or []
+        if not players:
+            return None
+        p = players[0]
+        url = p.get("strCutout") or p.get("strThumb") or ""
+        if not url:
+            return None
+        return _download_image(url)
+    except Exception:
+        return None
+
+
 # ── Public API ─────────────────────────────────────────────────────────────────
 
 def get_player_photo(player_name: str, size: int = 240,
-                      accent: tuple = (255, 215, 0)) -> Image.Image:
+                      accent: tuple = (255, 215, 0)) -> Optional[Image.Image]:
     """
-    Return a circular RGBA photo at *size*×*size*.
+    Return a circular RGBA photo at *size*×*size*, or None if no real photo found.
 
-    Falls back to a styled initials circle if Wikipedia has no image.
-    Always returns a valid Image — never None.
+    Resolution order:
+      1. Disk cache
+      2. Wikipedia (multi-step)
+      3. TheSportsDB API (strCutout / strThumb)
+
+    When None is returned the caller is expected to render a typographic fallback.
+    Border: 6px solid #E63946 (red), independent of team accent colour.
     """
     raw = _wiki_photo(player_name)
+    if not raw:
+        raw = _sportsdb_photo(player_name)
 
-    if raw:
-        raw = raw.resize((size, size), Image.LANCZOS)
-        out  = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-        out.paste(raw, (0, 0), mask)
-        bw = max(3, size // 28)
-        ImageDraw.Draw(out).ellipse((bw // 2, bw // 2,
-                                     size - bw // 2 - 1, size - bw // 2 - 1),
-                                    outline=accent, width=bw)
-        return out
+    if not raw:
+        return None
 
-    return _initials_circle(player_name, size=size, border=accent)
+    raw = raw.resize((size, size), Image.LANCZOS)
+    out  = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    out.paste(raw, (0, 0), mask)
+    # 6px #E63946 border regardless of team accent
+    ImageDraw.Draw(out).ellipse((3, 3, size - 4, size - 4),
+                                outline=(230, 57, 70), width=6)
+    return out
