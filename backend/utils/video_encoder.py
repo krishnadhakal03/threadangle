@@ -68,16 +68,18 @@ DEFAULT_QUALITY = "23"
 
 EXPECTED_WIDTH = 1080
 EXPECTED_HEIGHT = 1920
-# Duration validation is a GROSS-mismatch guard only (L2 fix): the
-# assembled video routinely drifts a fraction of a second from planned
-# (TTS narration runs longer than the estimate — L2 assembled 30.72s
-# vs 30.02s planned) and a good render must not fail on that. Sub-second
-# drift is removed beforehand by normalize_output_duration(); this
-# tolerance only catches a render that is seconds off plan.
-DEFAULT_DURATION_TOLERANCE_S = 2.0
+# Duration validation is a GROSS-mismatch guard only (L2 fix, user
+# decision Dec 5: ±1.5s): the assembled video routinely drifts a
+# fraction of a second from planned (TTS narration runs longer than
+# the estimate — L2 assembled 30.72s vs 30.02s planned) and a good
+# render must not fail on that. Sub-second drift is removed
+# beforehand by normalize_output_duration(); this tolerance only
+# catches a render that is seconds off plan.
+DEFAULT_DURATION_TOLERANCE_S = 1.5
 # Largest drift normalize_output_duration will trim/pad away. Anything
 # larger is left untouched so validate_output can fail it visibly.
-MAX_DURATION_NORMALIZE_S = 2.0
+# Same bar as the validation tolerance above: one number, ±1.5s.
+MAX_DURATION_NORMALIZE_S = 1.5
 
 
 def _video_encoder_mode() -> str:
@@ -194,7 +196,7 @@ def validate_output(
     Checks (ffprobe): the file exists and is readable, the video
     stream is exactly 1080x1920, an audio stream is present, and —
     when ``expected_duration_s`` is given — the duration is within
-    ``tolerance_s`` (default +/-0.5s) of planned.
+    ``tolerance_s`` (default ±1.5s) of planned.
 
     Returns ``{"ok": bool, "reason": str, "details": dict}`` where
     ``reason`` is ``"ok"`` on pass and names the failure otherwise

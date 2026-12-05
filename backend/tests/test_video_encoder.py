@@ -261,9 +261,21 @@ def test_validate_output_fails_short_file_with_named_reason(tmp_path):
     assert "3.00s" in result["reason"]
 
 
+def test_duration_tolerance_is_1_5s():
+    # User decision Dec 5: the validation bar is ±1.5s — one number
+    # shared by validation and the normalize window.
+    from utils.video_encoder import (
+        DEFAULT_DURATION_TOLERANCE_S,
+        MAX_DURATION_NORMALIZE_S,
+    )
+
+    assert DEFAULT_DURATION_TOLERANCE_S == 1.5
+    assert MAX_DURATION_NORMALIZE_S == 1.5
+
+
 def test_validate_output_passes_subsecond_drift(tmp_path):
     # L2: 30.72s assembled vs 30.02s planned (0.70s drift) must pass —
-    # duration validation is a gross-mismatch guard only (±2.0s).
+    # duration validation is a gross-mismatch guard only (±1.5s).
     good = _make_video(
         tmp_path / "drift.mp4", duration=6.7, size="1080x1920"
     )
@@ -271,11 +283,20 @@ def test_validate_output_passes_subsecond_drift(tmp_path):
     assert result["ok"] is True, result
 
 
+def test_validate_output_passes_just_inside_tolerance(tmp_path):
+    # 4.65s vs 6.0s planned: 1.35s drift, just inside the ±1.5s bar.
+    good = _make_video(
+        tmp_path / "inside.mp4", duration=4.65, size="1080x1920"
+    )
+    result = validate_output(good, expected_duration_s=6.0)
+    assert result["ok"] is True, result
+
+
 def test_validate_output_fails_just_outside_tolerance(tmp_path):
-    # 3.9s vs 6.0s planned: 2.1s out, just past the ±2.0s bar (L2 fix:
-    # the bar moved from ±0.5s — a 0.6s drift no longer fails).
+    # 4.35s vs 6.0s planned: 1.65s out, just past the ±1.5s bar (the
+    # bar moved from ±0.5s — a 0.6s drift no longer fails).
     short = _make_video(
-        tmp_path / "edge.mp4", duration=3.9, size="1080x1920"
+        tmp_path / "edge.mp4", duration=4.35, size="1080x1920"
     )
     result = validate_output(short, expected_duration_s=6.0)
     assert result["ok"] is False
@@ -327,8 +348,28 @@ def test_normalize_noop_within_threshold(tmp_path):
     assert abs(_probe_duration(good) - 6.02) <= 0.05
 
 
+def test_normalize_trims_drift_just_inside_window(tmp_path):
+    # 7.35s vs 6.00s: 1.35s drift, just inside the ±1.5s window —
+    # stream-copy trim to plan.
+    over = _make_video(tmp_path / "over135.mp4", duration=7.35, size="1080x1920")
+    result = normalize_output_duration(over, 6.0)
+    assert result["adjusted"] is True, result
+    assert abs(_probe_duration(over) - 6.0) <= 0.5, result
+    assert validate_output(over, expected_duration_s=6.0)["ok"] is True
+
+
+def test_normalize_leaves_drift_just_outside_window_untouched(tmp_path):
+    # 7.65s vs 6.00s: 1.65s drift, just outside the ±1.5s window —
+    # left as-is so validate_output can fail it visibly.
+    long = _make_video(tmp_path / "long165.mp4", duration=7.65, size="1080x1920")
+    result = normalize_output_duration(long, 6.0)
+    assert result["adjusted"] is False, result
+    assert abs(_probe_duration(long) - 7.65) <= 0.1
+    assert validate_output(long, expected_duration_s=6.0)["ok"] is False
+
+
 def test_normalize_leaves_gross_drift_untouched(tmp_path):
-    # 9.00s vs 6.00s: 3.0s drift exceeds the ±2.0s normalize window —
+    # 9.00s vs 6.00s: 3.0s drift exceeds the ±1.5s normalize window —
     # left as-is so validate_output can fail it visibly.
     long = _make_video(tmp_path / "long.mp4", duration=9.0, size="1080x1920")
     result = normalize_output_duration(long, 6.0)

@@ -1153,6 +1153,31 @@ def _wrap_text(draw, text: str, font, max_width: int, max_lines: int) -> list[st
     return lines
 
 
+def _wrap_text_with_shrink(draw, text: str, sizes, max_width: int, max_lines: int):
+    """Wrap a headline, shrinking the font until every word fits.
+
+    L2 fix (Dec 5): wrapping alone truncates a long headline after
+    ``max_lines`` ("YOUR LEGS PREDICT HOW…") — the words are lost even
+    though nothing overflows. Try each size in ``sizes`` (largest
+    first) and return the first ``(font, lines)`` whose lines carry
+    every word with no truncation marker. Falls back to the smallest
+    size with truncation, so the headline still never runs off the
+    card edge.
+    """
+    words = [w for w in re.split(r"\s+", _clean_text(text)) if w]
+    for size in sizes:
+        font = _try_load_font(size, bold=True)
+        lines = _wrap_text(draw, text, font, max_width=max_width, max_lines=max_lines)
+        complete = sum(len(line.split()) for line in lines) >= len(words)
+        truncated = any(line.endswith("…") for line in lines)
+        if complete and not truncated:
+            return font, lines
+    font = _try_load_font(sizes[-1], bold=True)
+    return font, _wrap_text(
+        draw, text, font, max_width=max_width, max_lines=max_lines
+    )
+
+
 def _ffmpeg_image_to_mp4(
     image_path: Path,
     out_path: Path,
@@ -1306,9 +1331,11 @@ def _render_info_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
     display = _clean_text(getattr(scene, "on_screen_text", "") or scene.subtitle or scene.source_text or "")
     title = _plate_title(display)
 
-    title_font = _try_load_font(104, bold=True)
-
-    title_lines = _wrap_text(draw, title, title_font, max_width=980, max_lines=2)
+    # Shrink the font before truncating: a long headline keeps all its
+    # words at a smaller size instead of losing them to "…" (L2 fix).
+    title_font, title_lines = _wrap_text_with_shrink(
+        draw, title, [104, 88, 72, 60, 48], max_width=980, max_lines=2
+    )
     y = 250
     for line in title_lines:
         draw.text((60, y), line, font=title_font, fill=(255, 255, 255))
@@ -1524,8 +1551,10 @@ def _render_cta_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
     draw.rounded_rectangle([card_x1 + 8, card_y1 + 8, card_x2 - 8, card_y1 + accent_height - 8], radius=44, fill=highlight_color)
 
     # Improved typography with better spacing and hierarchy
-    title_font = _try_load_font(96, bold=True)  # Slightly larger
-    lines = _wrap_text(draw, title, title_font, max_width=880, max_lines=3)
+    # Shrink before truncating (L2 fix): same helper as the info card.
+    title_font, lines = _wrap_text_with_shrink(
+        draw, title, [96, 80, 64, 48], max_width=880, max_lines=3
+    )
 
     # Better vertical spacing and positioning
     line_height = 124  # Increased spacing

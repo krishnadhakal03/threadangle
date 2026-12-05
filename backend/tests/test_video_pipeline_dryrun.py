@@ -986,3 +986,92 @@ class TestDownloadFile:
 
         with pytest.raises(Exception):
             await _download_file("https://example.com/missing.mp4", dest, client=mock_client)
+
+
+# ===========================================================================
+# L2 fix (Dec 5): headline never runs off the card edge — wrap, then
+# shrink the font before truncating, so a long headline keeps its words.
+# ===========================================================================
+
+class TestHeadlineWrapAndShrink:
+    def _draw(self):
+        from PIL import Image, ImageDraw
+
+        return ImageDraw.Draw(Image.new("RGB", (1080, 1920)))
+
+    def test_short_headline_keeps_full_size(self):
+        from utils.video_pipeline import _plate_title, _wrap_text_with_shrink
+
+        draw = self._draw()
+        font, lines = _wrap_text_with_shrink(
+            draw, _plate_title("Does The Talking."),
+            [104, 88, 72, 60, 48], max_width=980, max_lines=2,
+        )
+        assert lines == ["DOES THE", "TALKING"]
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            assert bbox[2] - bbox[0] <= 980, line
+
+    def test_long_headline_shrinks_instead_of_truncating(self):
+        from utils.video_pipeline import _plate_title, _wrap_text_with_shrink
+
+        draw = self._draw()
+        title = _plate_title("Your legs predict how long you will live after sixty five")
+        font, lines = _wrap_text_with_shrink(
+            draw, title, [104, 88, 72, 60, 48], max_width=980, max_lines=2,
+        )
+        # Every word survives — no "…" truncation — and every line fits.
+        assert " ".join(lines).replace(" ", "") == title.replace(" ", "")
+        assert not any(line.endswith("…") for line in lines)
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            assert bbox[2] - bbox[0] <= 980, line
+
+    def test_unbreakable_headline_never_overflows(self):
+        from utils.video_pipeline import _wrap_text_with_shrink
+
+        draw = self._draw()
+        font, lines = _wrap_text_with_shrink(
+            draw, "A" * 80, [104, 88, 72, 60, 48], max_width=980, max_lines=2,
+        )
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            assert bbox[2] - bbox[0] <= 980, line
+
+    def test_info_card_renders_long_headline_without_body_text(self):
+        from PIL import Image, ImageStat
+        from utils.video_pipeline import (
+            TEMP_DIR,
+            _render_info_card,
+        )
+
+        scene = ScenePlan(
+            idx=3, start=9.0, end=12.0, part="body",
+            source_text="Your legs predict how long you will live after sixty five.",
+            subtitle="Your legs predict how long you will live after sixty five.",
+            visual_description="person standing up from a chair, legs, test",
+            keywords=["test", "legs", "general"], energy="curiosity",
+        )
+        clip, _meta = _render_info_card(scene, "shrink-test")
+        try:
+            png = TEMP_DIR / "shrink-test_scene_3_info.png"
+            assert png.is_file()
+            img = Image.open(png).convert("RGB")
+            # Lit plate, never a black void.
+            assert float(ImageStat.Stat(img.convert("L")).mean[0]) >= 26.0
+            # No body/subtitle text in the bottom band: the karaoke is
+            # the single spoken-word layer.
+            bottom = img.crop((0, int(1920 * 0.70), 1080, 1920))
+            px = bottom.load()
+            near_white = sum(
+                1
+                for y in range(bottom.height)
+                for x in range(bottom.width)
+                if px[x, y][0] > 200 and px[x, y][1] > 200 and px[x, y][2] > 200
+            )
+            assert near_white == 0
+        finally:
+            from pathlib import Path as _Path
+
+            _Path(clip).unlink(missing_ok=True)
+            (TEMP_DIR / "shrink-test_scene_3_info.png").unlink(missing_ok=True)

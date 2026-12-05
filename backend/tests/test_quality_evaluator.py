@@ -233,15 +233,16 @@ def test_wrong_duration_fails_T2(tmp_path):
 
 def test_duration_tolerance_boundary(tmp_path):
     video = _clip(tmp_path / "edge.mp4")
-    # 2.4s planned vs 2.0s actual: 0.4s inside the ±2.0s tolerance.
-    report = evaluate_video(str(video), planned_duration_s=2.4)
-    assert _by_id(report, "technical")["T2"]["status"] == "pass"
-    # 2.7s planned: 0.7s drift — sub-second drift no longer fails (L2
-    # fix: the bar moved from ±0.5s to the shared ±2.0s guard).
+    # 2.7s planned vs 2.0s actual: 0.7s drift — the L2 case, sub-second
+    # drift no longer fails (the bar moved from ±0.5s to the shared
+    # ±1.5s guard, user decision Dec 5).
     report = evaluate_video(str(video), planned_duration_s=2.7)
     assert _by_id(report, "technical")["T2"]["status"] == "pass"
-    # 4.1s planned: 2.1s outside the tolerance.
-    report = evaluate_video(str(video), planned_duration_s=4.1)
+    # 3.35s planned: 1.35s drift, just inside the ±1.5s tolerance.
+    report = evaluate_video(str(video), planned_duration_s=3.35)
+    assert _by_id(report, "technical")["T2"]["status"] == "pass"
+    # 3.65s planned: 1.65s drift, just outside the tolerance.
+    report = evaluate_video(str(video), planned_duration_s=3.65)
     assert _by_id(report, "technical")["T2"]["status"] == "fail"
 
 
