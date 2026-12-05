@@ -227,13 +227,18 @@ def _ffmpeg_vf_path(p: Path) -> str:
     return s
 
 
-def _burn_captions(video: Path, srt: Path, dest: Path) -> bool:
+def _burn_captions(video: Path, srt: Path, dest: Path, portrait: bool = True) -> bool:
     """
     Hard-burn SRT captions into video using ffmpeg subtitles filter.
 
     Style: white text, dark semi-transparent background box (BorderStyle=3),
-    bottom-centre, MarginV=50 — readable on any footage background.
+    bottom-centre — readable on any footage background.
+
+    MarginV is in libass script units (SRT default PlayResY=288), scaled to the
+    video height. Portrait uses 75 (= ~500px on 1920) so the caption box stays
+    above the bottom 400px TikTok/Shorts UI zone (#129). Landscape keeps 50.
     """
+    margin_v = 75 if portrait else 50
     force_style = (
         "FontName=Arial,"
         "FontSize=16,"
@@ -245,7 +250,7 @@ def _burn_captions(video: Path, srt: Path, dest: Path) -> bool:
         "Outline=1,"
         "Shadow=0,"
         "Alignment=2,"                # bottom-centre
-        "MarginV=50"                  # 50px above bottom edge
+        f"MarginV={margin_v}"
     )
     srt_escaped = _ffmpeg_vf_path(srt)
     return _run([
@@ -358,7 +363,7 @@ def assemble_mp4(
         if srt and srt.exists():
             print(f"[assembler] Burning captions...")
             captioned = tmp / "captioned.mp4"
-            if _burn_captions(current, srt, captioned):
+            if _burn_captions(current, srt, captioned, portrait=(fmt != "long")):
                 current = captioned
             else:
                 print("[assembler] Caption burn failed — outputting without captions")
