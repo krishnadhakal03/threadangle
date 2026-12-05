@@ -16,8 +16,37 @@ DEFAULT_VOICE = os.getenv("EDGE_TTS_VOICE", "en-US-GuyNeural")
 
 
 def generate_edge_tts_sync(text: str, out_path: str, voice: str | None = None) -> str:
-    """Synchronous wrapper — safe to call from sync FastAPI handlers."""
-    return asyncio.run(_generate(text, out_path, voice or DEFAULT_VOICE))
+    """Synchronous wrapper — safe to call from sync FastAPI handlers.
+
+    L2 fix: ``asyncio.run()`` raises when the caller already runs an
+    event loop (the render worker does), which used to fail Edge TTS
+    on every render and silently fall back to gTTS. When a loop is
+    running, run the coroutine on a dedicated thread with its own
+    loop instead.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_generate(text, out_path, voice or DEFAULT_VOICE))
+
+    import threading
+
+    result: dict = {}
+
+    def _run() -> None:
+        try:
+            result["path"] = asyncio.run(
+                _generate(text, out_path, voice or DEFAULT_VOICE)
+            )
+        except Exception as exc:  # noqa: BLE001 — re-raised on the caller
+            result["error"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join()
+    if "error" in result:
+        raise result["error"]
+    return result["path"]
 
 
 async def _generate(text: str, out_path: str, voice: str) -> str:

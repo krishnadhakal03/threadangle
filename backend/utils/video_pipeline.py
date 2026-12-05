@@ -1030,6 +1030,48 @@ def _apply_stock_scene_pacing_clamps(scenes: List["ScenePlan"]) -> List["ScenePl
 _CARD_W = 1080
 _CARD_H = 1920
 
+# A fallback motion-plate must never ship darker than a stock clip the
+# fetcher would reject (stock luma floor is 26; L2's plates measured
+# 16.5 / 23.2 and read as a black void on screen).
+PLATE_MIN_MEAN_LUMA = 26.0
+
+
+def _plate_title(text: str) -> str:
+    """Uppercase headline for a motion-plate card.
+
+    Spaces are KEPT so the title wraps into readable lines. The old
+    pattern used ``\\\\s`` inside a raw string, which matches a literal
+    backslash + ``s`` — spaces were stripped, the headline glued into
+    one unbreakable token (``DOESTHETALKING``), and the single token
+    ran to the frame edge (L2).
+    """
+    title = _clean_text(text or "").strip().upper()
+    title = re.sub(r"[^A-Z0-9\s'’\-]", "", title)
+    return title or "KEY IDEA"
+
+
+def _ensure_plate_luma(img, floor: float = PLATE_MIN_MEAN_LUMA):
+    """Brighten a plate image until its mean luma clears ``floor``.
+
+    The designed palette should already clear it; this is the guard
+    that makes "never black" a property of the builder rather than of
+    one palette choice. At most two brightness passes, then returns
+    the image as-is (never raises, never loops forever).
+    """
+    from PIL import ImageEnhance, ImageStat
+
+    for _ in range(2):
+        try:
+            luma = float(ImageStat.Stat(img.convert("L")).mean[0])
+        except Exception:
+            return img
+        if luma >= floor:
+            return img
+        img = ImageEnhance.Brightness(img).enhance(1.6)
+        img = ImageEnhance.Contrast(img).enhance(1.1)
+    return img
+
+
 
 def _stable_seed(*parts: str) -> int:
     blob = "|".join([str(p or "") for p in parts]).encode("utf-8")
@@ -1227,11 +1269,16 @@ def _render_info_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
     png_path = TEMP_DIR / f"{run_id}_scene_{scene.idx}_info.png"
     out_path = RAW_DIR / f"{run_id}_scene_{scene.idx}_info.mp4"
 
-    img = Image.new("RGB", (_CARD_W, _CARD_H), (10, 12, 18))
+    # Designed plate, never a black void (L2 fix): the old near-black
+    # gradient (top (18,20,32) -> bottom (6,8,14), mean luma 16.5) read
+    # as empty black on screen. This palette is visibly lit — mean
+    # luma clears the stock floor (26) — and _ensure_plate_luma below
+    # enforces that floor on the finished image.
+    img = Image.new("RGB", (_CARD_W, _CARD_H), (38, 48, 78))
     draw = ImageDraw.Draw(img)
-    # High-contrast gradient background.
-    top = (18, 20, 32)
-    bottom = (6, 8, 14)
+    # Lit gradient background.
+    top = (66, 82, 128)
+    bottom = (26, 32, 60)
     for yy in range(_CARD_H):
         t = yy / float(max(1, _CARD_H - 1))
         col = (
@@ -1241,32 +1288,25 @@ def _render_info_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
         )
         draw.line([(0, yy), (_CARD_W, yy)], fill=col)
 
-    # Subtle dark overlays to enforce hierarchy (headline band + footer band).
+    # Light overlays to enforce hierarchy (headline band + footer band).
     try:
         from PIL import Image as _PILImage
 
         overlay = _PILImage.new("RGBA", (_CARD_W, _CARD_H), (0, 0, 0, 0))
         od = ImageDraw.Draw(overlay)
-        od.rectangle([0, 0, _CARD_W, int(_CARD_H * 0.44)], fill=(0, 0, 0, 86))
-        od.rectangle([0, int(_CARD_H * 0.70), _CARD_W, _CARD_H], fill=(0, 0, 0, 68))
+        od.rectangle([0, 0, _CARD_W, int(_CARD_H * 0.44)], fill=(0, 0, 0, 34))
+        od.rectangle([0, int(_CARD_H * 0.70), _CARD_W, _CARD_H], fill=(0, 0, 0, 26))
         img = _PILImage.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
         draw = ImageDraw.Draw(img)
     except Exception:
         pass
-    draw.rectangle([0, 0, _CARD_W, 170], fill=(18, 24, 40))
+    draw.rectangle([0, 0, _CARD_W, 170], fill=(40, 52, 88))
     draw.rectangle([0, 168, _CARD_W, 178], fill=(255, 210, 64))
 
     display = _clean_text(getattr(scene, "on_screen_text", "") or scene.subtitle or scene.source_text or "")
-    title = display.strip().upper()
-    title = re.sub(r"[^A-Z0-9\\s'’-]", "", title)
-    if not title:
-        title = "KEY IDEA"
-
-    body = _clean_text(scene.subtitle or scene.source_text or "")
-    body = re.sub(r"\s+", " ", body)
+    title = _plate_title(display)
 
     title_font = _try_load_font(104, bold=True)
-    body_font = _try_load_font(56, bold=False)
 
     title_lines = _wrap_text(draw, title, title_font, max_width=980, max_lines=2)
     y = 250
@@ -1274,13 +1314,11 @@ def _render_info_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
         draw.text((60, y), line, font=title_font, fill=(255, 255, 255))
         y += 118
 
-    if body and body.strip().upper() != title:
-        body_lines = _wrap_text(draw, body, body_font, max_width=960, max_lines=3)
-        y2 = max(int(_CARD_H * 0.70), y + 60)
-        for line in body_lines:
-            draw.text((60, y2), line, font=body_font, fill=(220, 232, 255))
-            y2 += 72
-
+    # No body text on the plate (L2 fix): the body was the narration /
+    # subtitle — the same words the ASS karaoke layer speaks at the same
+    # time. The plate carries the headline only; the karaoke is the
+    # single spoken-word layer.
+    img = _ensure_plate_luma(img)
     img.save(png_path, "PNG")
     zoom_start = 1.0
     zoom_end = 1.04  # allowed slightly stronger for info scenes
@@ -1459,12 +1497,13 @@ def _render_cta_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
         else:
             raw = "FOLLOW FOR MORE"
 
-    title = raw.strip().upper()
-    title = re.sub(r"[^A-Z0-9\\s'’-]", "", title)
+    title = _plate_title(raw)
 
-    # Enhanced color scheme for higher contrast and visual impact
-    bg_color = (8, 8, 12)  # Deeper background
-    card_bg = (28, 32, 48)  # Slightly lighter card background
+    # Lit color scheme (L2 fix): the old near-black background (8,8,12,
+    # mean luma 23.2) read as a black void. Same layout, visibly lit —
+    # _ensure_plate_luma below enforces the stock luma floor (26).
+    bg_color = (24, 30, 52)
+    card_bg = (48, 58, 92)  # Lighter card background
     accent_color = (255, 193, 7)  # More vibrant gold accent
     text_color = (255, 255, 255)  # Pure white for maximum contrast
 
@@ -1481,7 +1520,7 @@ def _render_cta_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
     draw.rounded_rectangle([card_x1, card_y1, card_x2, card_y1 + accent_height], radius=0, fill=accent_color)
 
     # Add subtle inner shadow/highlight for depth
-    highlight_color = (48, 52, 68)
+    highlight_color = (66, 74, 104)
     draw.rounded_rectangle([card_x1 + 8, card_y1 + 8, card_x2 - 8, card_y1 + accent_height - 8], radius=44, fill=highlight_color)
 
     # Improved typography with better spacing and hierarchy
@@ -1499,6 +1538,7 @@ def _render_cta_card(scene: "ScenePlan", run_id: str) -> tuple[str, dict]:
         draw.text((card_x1 + 52, y + 2), line, font=title_font, fill=(0, 0, 0))
         draw.text((card_x1 + 50, y), line, font=title_font, fill=text_color)
 
+    img = _ensure_plate_luma(img)
     img.save(png_path, "PNG")
     zoom_start = 1.0
     zoom_end = 1.04  # allowed slightly stronger for CTA, keep readable
@@ -2629,7 +2669,11 @@ async def _search_pexels_video(query: str, min_duration: float = 2.0, client: Op
         "size": "small",
     }
     close_client = client is None
-    api_client = client or httpx.AsyncClient(timeout=30.0)
+    # trust_env=False: the app is local-first and calls the stock APIs
+    # directly. With the default, httpx parses the process proxy env
+    # at construction — a NO_PROXY entry with bracketed IPv6 (e.g.
+    # "[::1]") raises InvalidURL before any request (L2 fix).
+    api_client = client or httpx.AsyncClient(timeout=30.0, trust_env=False)
     try:
         res = await api_client.get("https://api.pexels.com/v1/videos/search", headers=headers, params=params)
         res.raise_for_status()
@@ -2714,7 +2758,7 @@ async def _search_pixabay_video(query: str, min_duration: float = 2.0, client: O
         "order": "popular",
     }
     close_client = client is None
-    api_client = client or httpx.AsyncClient(timeout=30.0)
+    api_client = client or httpx.AsyncClient(timeout=30.0, trust_env=False)
     try:
         res = await api_client.get("https://pixabay.com/api/videos/", params=params)
         res.raise_for_status()
@@ -2891,7 +2935,12 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
     timeout = httpx.Timeout(60.0, connect=10.0)
 
     import traceback
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    # trust_env=False: see the Pexels/Pixabay search helpers above —
+    # a bracketed-IPv6 NO_PROXY entry otherwise raises InvalidURL at
+    # client construction, before any request (L2 fix).
+    async with httpx.AsyncClient(
+        timeout=timeout, follow_redirects=True, trust_env=False
+    ) as client:
         sem = asyncio.Semaphore(1 if mode in ("stock", "local_video") else 4)
         used_clips: set = set()  # Track used clips to avoid duplicates (Batch 2A)
         recent_visual_profiles: List[dict] = []
@@ -3610,7 +3659,7 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
             "-threads", str(max(2, os.cpu_count() or 4)),
             str(final_path)]
 
-    print(f"[VIDEO] ffmpeg fast-path ({codec}): {len(valid)} scenes → {final_path}")
+    print(f"[VIDEO] ffmpeg fast-path ({codec}): {len(valid)} scenes -> {final_path}")
     try:
         subprocess.run(cmd, check=True, timeout=900,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3632,7 +3681,7 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
             check=True, timeout=60,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        print(f"[THUMBNAIL] Saved portrait thumbnail (1080×1920): {thumbnail_path}")
+        print(f"[THUMBNAIL] Saved portrait thumbnail (1080x1920): {thumbnail_path}")
     except Exception as e:
         print(f"[THUMBNAIL] Failed to generate thumbnail: {e}")
         thumbnail_path = None
@@ -3854,7 +3903,7 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
             im = im.resize((1080, 1920), Image.Resampling.LANCZOS)
         im.save(thumbnail_path, "JPEG", quality=92)
         thumb_clip.close()
-        print(f"[THUMBNAIL] Saved portrait thumbnail (1080×1920) from {thumb_source}: {thumbnail_path}")
+        print(f"[THUMBNAIL] Saved portrait thumbnail (1080x1920) from {thumb_source}: {thumbnail_path}")
     except Exception as e:
         print(f"[THUMBNAIL] Failed to generate thumbnail: {e}")
         thumbnail_path = None

@@ -68,7 +68,16 @@ DEFAULT_QUALITY = "23"
 
 EXPECTED_WIDTH = 1080
 EXPECTED_HEIGHT = 1920
-DEFAULT_DURATION_TOLERANCE_S = 0.5
+# Duration validation is a GROSS-mismatch guard only (L2 fix): the
+# assembled video routinely drifts a fraction of a second from planned
+# (TTS narration runs longer than the estimate — L2 assembled 30.72s
+# vs 30.02s planned) and a good render must not fail on that. Sub-second
+# drift is removed beforehand by normalize_output_duration(); this
+# tolerance only catches a render that is seconds off plan.
+DEFAULT_DURATION_TOLERANCE_S = 2.0
+# Largest drift normalize_output_duration will trim/pad away. Anything
+# larger is left untouched so validate_output can fail it visibly.
+MAX_DURATION_NORMALIZE_S = 2.0
 
 
 def _video_encoder_mode() -> str:
@@ -262,3 +271,153 @@ def validate_output(
                 "details": details,
             }
     return {"ok": True, "reason": "ok", "details": details}
+
+
+def normalize_output_duration(
+    path: str | Path,
+    target_s: float,
+    *,
+    max_adjust_s: float = MAX_DURATION_NORMALIZE_S,
+) -> dict:
+    """Trim/pad an assembled MP4 to the planned duration (L2 fix).
+
+    Assembly drift is normal: the narration audio usually runs a little
+    longer than the estimate, so the muxed file ends up a fraction of a
+    second over plan. Before this fix the render then FAILED validation
+    on that sub-second drift (L2: 30.72s vs 30.02s planned, 0.70s over
+    a ±0.50s tolerance) even though the video was good.
+
+    * drift within 0.05s: no-op.
+    * over plan by <= ``max_adjust_s``: stream-copy trim (``-t`` + ``-c
+      copy`` — packet-accurate, no re-encode).
+    * under plan by <= ``max_adjust_s``: pad by cloning the last video
+      frame (``tpad``) and padding the audio (``apad``) — a re-encode,
+      so only used for small gaps.
+    * drift larger than ``max_adjust_s`` either way: left untouched so
+      ``validate_output`` can fail it visibly as a gross mismatch.
+
+    The file is replaced in place (via a temp file + ``os.replace``)
+    only when the adjusted file probes within 0.5s of target.
+    Returns ``{"adjusted": bool, "duration_s": float, "reason": str}``.
+    Never raises.
+    """
+    path = str(path)
+    try:
+        target = float(target_s)
+    except (TypeError, ValueError):
+        return {
+            "adjusted": False,
+            "duration_s": 0.0,
+            "reason": f"invalid target duration: {target_s!r}",
+        }
+    if target <= 0:
+        return {
+            "adjusted": False,
+            "duration_s": 0.0,
+            "reason": f"invalid target duration: {target_s!r}",
+        }
+    probe = _ffprobe_json(path)
+    if probe is None:
+        return {
+            "adjusted": False,
+            "duration_s": 0.0,
+            "reason": f"ffprobe could not read output: {path}",
+        }
+    try:
+        duration = float((probe.get("format") or {}).get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if duration <= 0:
+        return {
+            "adjusted": False,
+            "duration_s": duration,
+            "reason": f"output has no duration: {path}",
+        }
+    drift = duration - target
+    if abs(drift) <= 0.05:
+        return {
+            "adjusted": False,
+            "duration_s": duration,
+            "reason": "within 0.05s of planned — no adjustment",
+        }
+    if abs(drift) > float(max_adjust_s):
+        return {
+            "adjusted": False,
+            "duration_s": duration,
+            "reason": (
+                f"drift {drift:+.2f}s exceeds normalize window "
+                f"±{float(max_adjust_s):.2f}s — leaving as-is"
+            ),
+        }
+    tmp = str(Path(path).with_suffix(".norm.mp4"))
+    try:
+        if drift > 0:
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", path,
+                "-t", f"{target:.3f}",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                tmp,
+            ]
+        else:
+            gap = -drift
+            codec, encoder_args = get_encoder(quality=DEFAULT_QUALITY)
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", path,
+                "-vf", f"tpad=stop_mode=clone:stop_duration={gap:.3f}",
+                "-af", f"apad=whole_dur={target:.3f}",
+                "-t", f"{target:.3f}",
+                "-c:v", codec, *encoder_args,
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                tmp,
+            ]
+        subprocess.run(
+            cmd, check=True, timeout=600,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        adjusted_probe = _ffprobe_json(tmp)
+        if adjusted_probe is None:
+            return {
+                "adjusted": False,
+                "duration_s": duration,
+                "reason": "adjusted file could not be probed — keeping original",
+            }
+        try:
+            new_duration = float(
+                (adjusted_probe.get("format") or {}).get("duration") or 0.0
+            )
+        except (TypeError, ValueError):
+            new_duration = 0.0
+        if abs(new_duration - target) > 0.5:
+            return {
+                "adjusted": False,
+                "duration_s": duration,
+                "reason": (
+                    f"adjustment landed at {new_duration:.2f}s, still "
+                    f"over 0.5s from planned {target:.2f}s — keeping original"
+                ),
+            }
+        import os as _os
+
+        _os.replace(tmp, path)
+        return {
+            "adjusted": True,
+            "duration_s": new_duration,
+            "reason": (
+                f"trimmed/padded {duration:.2f}s -> {new_duration:.2f}s "
+                f"(planned {target:.2f}s)"
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 — never fail the render here
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 — best effort cleanup
+            pass
+        return {
+            "adjusted": False,
+            "duration_s": duration,
+            "reason": f"normalization failed ({exc}) — keeping original",
+        }

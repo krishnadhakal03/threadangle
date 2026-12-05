@@ -51,6 +51,7 @@ from pathlib import Path
 
 from utils.evidence_director import all_sourced_or_flagged
 from utils.video_encoder import (
+    DEFAULT_DURATION_TOLERANCE_S,
     EXPECTED_HEIGHT,
     EXPECTED_WIDTH,
     validate_output,
@@ -63,7 +64,11 @@ logger = logging.getLogger("threadangle.quality_evaluator")
 
 FRAME_WIDTH = 1080
 FRAME_HEIGHT = 1920
-DURATION_TOLERANCE_S = 0.5
+# T2 duration tolerance shares the validation bar (video_encoder): a
+# gross-mismatch guard only. Sub-second drift is normalized away before
+# QA runs, so T2 must not export-block a render that passed validation
+# on the same drift (L2 fix).
+DURATION_TOLERANCE_S = DEFAULT_DURATION_TOLERANCE_S
 AV_OFFSET_MAX_S = 0.1
 MAX_SILENT_STRETCH_S = 0.5
 SILENCE_NOISE_DB = -50

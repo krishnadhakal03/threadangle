@@ -95,6 +95,7 @@ from models import Generation, ShotPlan, ShotScene
 from routes.voice_gen import VoiceGenRequest, generate_voice
 from utils.ai_video import fetch_runwayml_clip
 from utils.asset_router import (
+    _try_stock_search,
     record_hero_clip_event,
     record_local_image_event,
     record_local_video_event,
@@ -129,16 +130,19 @@ from utils.quality_evaluator import (
     report_to_json,
 )
 from utils.runwayml_client import RunwayMLClient
-from utils.video_encoder import validate_output
+from utils.video_encoder import normalize_output_duration, validate_output
 from utils.local_image import parse_sdxl_seed
 from utils.local_upscale import upscale_plate
 from utils.local_video import parse_wan_seed
 from utils.video_pipeline import (
+    RAW_DIR,
     ScenePlan,
+    _download_file,
     _ffprobe_duration,
     _image_to_mp4,
     _render_cta_card,
     _render_info_card,
+    _sample_video_luma,
     assemble_video,
     fetch_scene_clips,
     new_run_id,
@@ -402,6 +406,96 @@ async def _record_hero_clip(factory, batch_id, plan_id, scene_idx, clip_path, cr
             f"[SHOTPLAN_RENDER] hero-clip audit event failed for "
             f"scene {scene_idx}: {exc}"
         )
+
+
+async def _try_stock_retry_for_plate(
+    factory, batch_id, plan_id, scene_row, scene_plan, run_id
+) -> str | None:
+    """One render-time stock attempt for a fallback-approved motion-plate
+    scene (L2 fix).
+
+    Route-time search may have failed transiently, or stock keys may
+    have been added after routing — either way the plate is the last
+    resort, not the first try. Returns a local clip path on success
+    (and updates the scene row to stock so the QA report says so),
+    else ``None`` and the caller builds the designed plate. Never
+    raises — any failure here is a quiet fall-through to the plate.
+    """
+    if not (os.getenv("PEXELS_API_KEY") or os.getenv("PIXABAY_API_KEY")):
+        return None
+    try:
+        from utils.asset_router import _stock_queries
+
+        primary, broader = _stock_queries(scene_plan)
+        queries = [
+            q for q in list(primary) + ([broader] if broader else []) if q
+        ][:2]
+        import httpx
+
+        dest = RAW_DIR / f"{run_id}_scene_{scene_plan.idx}_stock_retry.mp4"
+        # trust_env=False: the app is local-first and downloads stock
+        # directly. With the default, httpx parses the process proxy
+        # env at client construction — a NO_PROXY entry with bracketed
+        # IPv6 (e.g. "[::1]") raises InvalidURL before any request,
+        # which silently killed the retry on this VM.
+        async with httpx.AsyncClient(
+            timeout=60.0, follow_redirects=True, trust_env=False
+        ) as client:
+            for query in queries:
+                url, provider = await _try_stock_search(query, [])
+                if not url:
+                    continue
+                try:
+                    await _download_file(url, dest, client=client)
+                except Exception as exc:  # noqa: BLE001 — try next query
+                    print(
+                        "[SHOTPLAN_RENDER] stock retry download failed "
+                        f"for scene {scene_plan.idx} ({provider}): {exc}"
+                    )
+                    continue
+                if _ffprobe_duration(str(dest)) <= 0:
+                    continue
+                min_luma = (
+                    32.0
+                    if str(scene_plan.part or "").lower() in {"hook", "cta"}
+                    else 26.0
+                )
+                if _sample_video_luma(dest) < min_luma:
+                    print(
+                        "[SHOTPLAN_RENDER] stock retry clip for scene "
+                        f"{scene_plan.idx} rejected as too dark"
+                    )
+                    continue
+                print(
+                    "[SHOTPLAN_RENDER] stock retry found a clip for "
+                    f"scene {scene_plan.idx} ({provider}): {url}"
+                )
+                try:
+                    async with factory() as db:
+                        row = (
+                            await db.execute(
+                                select(ShotScene).where(
+                                    ShotScene.id == scene_row.id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if row is not None:
+                            row.asset_source = "stock"
+                            row.asset_ref = url
+                            await db.commit()
+                except Exception as exc:  # noqa: BLE001 — audit must not fail render
+                    print(
+                        "[SHOTPLAN_RENDER] stock retry row update failed "
+                        f"for scene {scene_plan.idx}: {exc}"
+                    )
+                return str(dest)
+    except Exception as exc:  # noqa: BLE001 — fall through to the plate
+        print(
+            "[SHOTPLAN_RENDER] stock retry failed for scene "
+            f"{scene_plan.idx}: {exc} — building the plate"
+        )
+    return None
+
 
 
 async def _fail(
@@ -791,17 +885,28 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         for scene_plan, s in zip(scene_plans, scenes):
             source = (s.asset_source or "").strip()
             if source == "motion-plate":
-                # The plate does not exist until render: build it now
-                # from the scene's on-screen text (the fallback the
-                # user approved). CTA gets the CTA card, the rest the
-                # info card — the existing Pillow builders.
-                builder = (
-                    _render_cta_card if s.part == "cta" else _render_info_card
+                # L2 fix: the plate is the last resort, not the first
+                # try — one render-time stock attempt first (keys may
+                # have been added after routing, or the route-time
+                # search failed transiently). Any failure falls through
+                # to the designed plate below.
+                retry_clip = await _try_stock_retry_for_plate(
+                    factory, batch_id, plan_id, s, scene_plan, run_id
                 )
-                clip_path, _meta = await asyncio.to_thread(
-                    builder, scene_plan, run_id
-                )
-                scene_plan.clip_path = str(clip_path)
+                if retry_clip:
+                    scene_plan.clip_path = retry_clip
+                else:
+                    # The plate does not exist until render: build it now
+                    # from the scene's on-screen text (the fallback the
+                    # user approved). CTA gets the CTA card, the rest the
+                    # info card — the existing Pillow builders.
+                    builder = (
+                        _render_cta_card if s.part == "cta" else _render_info_card
+                    )
+                    clip_path, _meta = await asyncio.to_thread(
+                        builder, scene_plan, run_id
+                    )
+                    scene_plan.clip_path = str(clip_path)
             elif source == "local-image":
                 # Gate 5: the SDXL PNG was generated at route time
                 # and named by asset_ref. Upscale 1024x1024 ->
@@ -948,6 +1053,21 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             # marked done.
             planned_s = plan.planned_duration_s or measured_s
             _t_validation = time.perf_counter()
+            # L2 fix: assembly drift is normal (narration runs a little
+            # long), so trim/pad the file to planned BEFORE validating
+            # — a good render must not fail on sub-second drift. A
+            # gross mismatch is left untouched and still fails below.
+            normalization = await asyncio.to_thread(
+                normalize_output_duration, video_path, planned_s
+            )
+            if normalization.get("adjusted"):
+                video_dur = float(
+                    normalization.get("duration_s") or video_dur
+                )
+                print(
+                    f"[SHOTPLAN_RENDER] {plan_id} duration normalized: "
+                    f"{normalization.get('reason')}"
+                )
             validation = await asyncio.to_thread(
                 validate_output, video_path, planned_s
             )

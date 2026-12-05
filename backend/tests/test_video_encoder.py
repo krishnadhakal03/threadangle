@@ -55,7 +55,11 @@ os.environ.setdefault(
 )
 
 from utils import video_encoder  # noqa: E402
-from utils.video_encoder import get_encoder, validate_output  # noqa: E402
+from utils.video_encoder import (  # noqa: E402
+    get_encoder,
+    normalize_output_duration,
+    validate_output,
+)
 
 NVENC_CAPABILITY = {
     "available": True,
@@ -257,10 +261,21 @@ def test_validate_output_fails_short_file_with_named_reason(tmp_path):
     assert "3.00s" in result["reason"]
 
 
+def test_validate_output_passes_subsecond_drift(tmp_path):
+    # L2: 30.72s assembled vs 30.02s planned (0.70s drift) must pass —
+    # duration validation is a gross-mismatch guard only (±2.0s).
+    good = _make_video(
+        tmp_path / "drift.mp4", duration=6.7, size="1080x1920"
+    )
+    result = validate_output(good, expected_duration_s=6.0)
+    assert result["ok"] is True, result
+
+
 def test_validate_output_fails_just_outside_tolerance(tmp_path):
-    # 5.4s vs 6.0s planned: 0.6s out, just past the ±0.5s bar.
+    # 3.9s vs 6.0s planned: 2.1s out, just past the ±2.0s bar (L2 fix:
+    # the bar moved from ±0.5s — a 0.6s drift no longer fails).
     short = _make_video(
-        tmp_path / "edge.mp4", duration=5.4, size="1080x1920"
+        tmp_path / "edge.mp4", duration=3.9, size="1080x1920"
     )
     result = validate_output(short, expected_duration_s=6.0)
     assert result["ok"] is False
@@ -271,6 +286,61 @@ def test_validate_output_fails_missing_file(tmp_path):
     result = validate_output(tmp_path / "does-not-exist.mp4", 6.0)
     assert result["ok"] is False
     assert "missing" in result["reason"], result
+
+
+# ── normalize_output_duration (L2 fix) ────────────────────────────────
+
+def _probe_duration(path: Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    return float(out.stdout.strip() or 0.0)
+
+
+def test_normalize_trims_overlong_file(tmp_path):
+    # L2 case, scaled: 6.70s vs 6.00s planned — stream-copy trim to plan.
+    over = _make_video(tmp_path / "over.mp4", duration=6.7, size="1080x1920")
+    result = normalize_output_duration(over, 6.0)
+    assert result["adjusted"] is True, result
+    assert abs(_probe_duration(over) - 6.0) <= 0.5, result
+    assert validate_output(over, expected_duration_s=6.0)["ok"] is True
+
+
+def test_normalize_pads_short_file(tmp_path):
+    # 5.30s vs 6.00s planned — clone-last-frame + audio pad to plan.
+    short = _make_video(tmp_path / "short.mp4", duration=5.3, size="1080x1920")
+    result = normalize_output_duration(short, 6.0)
+    assert result["adjusted"] is True, result
+    assert abs(_probe_duration(short) - 6.0) <= 0.5, result
+    assert validate_output(short, expected_duration_s=6.0)["ok"] is True
+
+
+def test_normalize_noop_within_threshold(tmp_path):
+    # 6.02s vs 6.00s: inside 0.05s — file untouched.
+    good = _make_video(tmp_path / "good.mp4", duration=6.02, size="1080x1920")
+    before = good.stat().st_mtime_ns
+    result = normalize_output_duration(good, 6.0)
+    assert result["adjusted"] is False, result
+    assert good.stat().st_mtime_ns == before
+    assert abs(_probe_duration(good) - 6.02) <= 0.05
+
+
+def test_normalize_leaves_gross_drift_untouched(tmp_path):
+    # 9.00s vs 6.00s: 3.0s drift exceeds the ±2.0s normalize window —
+    # left as-is so validate_output can fail it visibly.
+    long = _make_video(tmp_path / "long.mp4", duration=9.0, size="1080x1920")
+    result = normalize_output_duration(long, 6.0)
+    assert result["adjusted"] is False, result
+    assert abs(_probe_duration(long) - 9.0) <= 0.1
+    assert validate_output(long, expected_duration_s=6.0)["ok"] is False
+
+
+def test_normalize_missing_file_never_raises(tmp_path):
+    result = normalize_output_duration(tmp_path / "nope.mp4", 6.0)
+    assert result["adjusted"] is False
+    assert "could not be probed" in result["reason"] or "missing" in result["reason"]
 
 
 # ── Assembly uses get_encoder() ───────────────────────────────────────
