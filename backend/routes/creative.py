@@ -72,7 +72,17 @@ import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from sqlalchemy import select
@@ -82,6 +92,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from auth import require_full_access_user
 from database import get_db
 from models import BatchJob, Generation, HookSet, ShotPlan, ShotScene, User
+from utils.asset_router import (
+    ALL_ASSET_SOURCES as _ALL_ASSET_SOURCES,
+    UPLOAD_PENDING_STATUS as _UPLOAD_PENDING,
+    USER_UPLOAD_SOURCE as _USER_UPLOAD,
+)
+from utils.user_clip_upload import ClipUploadError, store_scene_clip
+from utils.video_artifacts import generated_root
 from utils.batch_queue import create_batch_row, find_batch_by_idempotency_key
 from utils.asset_router import (
     apply_routing,
@@ -1183,9 +1200,12 @@ async def create_plan(
 # scenes — it runs as a FastAPI BackgroundTasks task after this
 # endpoint returns, so no render slot is acquired or held here.
 
-ASSET_SOURCES = ("stock", "motion-plate", "runway")
-# asset_status values that BLOCK plan-level approval.
-BLOCKING_ASSET_STATUSES = ("unmatched", "fallback-proposed")
+# Full enum, incl. local-image / local-video (the UI already offers
+# them) and the user-upload tier (issue #138).
+ASSET_SOURCES = _ALL_ASSET_SOURCES
+# asset_status values that BLOCK plan-level approval. An uploaded clip
+# stays "upload-pending" until the user approves it per scene.
+BLOCKING_ASSET_STATUSES = ("unmatched", "fallback-proposed", _UPLOAD_PENDING)
 # A plan in flight cannot be edited or re-approved.
 EDITABLE_PLAN_STATUSES = ("draft", "approved", "failed", "done")
 
@@ -1621,6 +1641,7 @@ async def update_shot_plan_scene(
                 detail="keywords must be a list of strings",
             )
         scene.keywords = json.dumps(keywords)
+    was_upload = scene.asset_source == _USER_UPLOAD
     if "asset_source" in payload:
         source = payload.get("asset_source")
         if source is not None and source not in ASSET_SOURCES:
@@ -1628,7 +1649,25 @@ async def update_shot_plan_scene(
                 status_code=400,
                 detail=f"asset_source must be one of {', '.join(ASSET_SOURCES)}",
             )
+        if source == _USER_UPLOAD and not was_upload:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "user-upload scenes are set by uploading a clip "
+                    "(POST .../upload-clip), not by editing the source"
+                ),
+            )
         scene.asset_source = source
+        if was_upload and source != _USER_UPLOAD and "asset_ref" not in payload:
+            # Switching away from an uploaded clip drops it.
+            scene.asset_ref = None
+            scene.asset_status = "unmatched"
+            scene.approved = False
+    if "asset_ref" in payload and scene.asset_source == _USER_UPLOAD:
+        raise HTTPException(
+            status_code=400,
+            detail="An uploaded clip's asset_ref cannot be edited; upload a new clip",
+        )
     if "asset_ref" in payload:
         ref = payload.get("asset_ref")
         ref = str(ref).strip() if ref else None
@@ -1722,6 +1761,122 @@ async def approve_scene_fallback(
                 else ""
             )
         ),
+    )
+    await db.commit()
+    await db.refresh(scene)
+    return _scene_response(scene)
+
+
+def _parse_trim(raw: str | None, name: str) -> float | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{name} must be a number") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise HTTPException(status_code=400, detail=f"{name} must be a number")
+    return value
+
+
+@router.post("/shot-plan/{plan_id}/scenes/{scene_id}/upload-clip")
+async def upload_scene_clip(
+    plan_id: str,
+    scene_id: int,
+    file: UploadFile = File(...),
+    trim_start: str | None = Form(None),
+    trim_end: str | None = Form(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Upload the user's own clip for one scene (issue #138).
+
+    The clip is validated (readable video, sane duration), optionally
+    trimmed (``trim_start`` / ``trim_end`` seconds), stored under the
+    generated root, and assigned to the scene as ``user-upload`` with
+    ``asset_status = upload-pending`` — it must be approved per scene
+    (``approve-upload``) before the plan can be approved or rendered.
+    A bad upload is a 400 with the reason; nothing is substituted.
+    Local only: no render is triggered, nothing is spent (dry-run safe).
+    """
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    if plan.status == "rendering":
+        raise HTTPException(
+            status_code=400,
+            detail="Shot plan is rendering — wait for the render to finish",
+        )
+    scene = await _load_scene(db, plan, scene_id)
+    start = _parse_trim(trim_start, "trim_start")
+    end = _parse_trim(trim_end, "trim_end")
+    data = await file.read()
+    try:
+        path, duration = await asyncio.to_thread(
+            store_scene_clip,
+            root=generated_root(),
+            plan_id=plan.id,
+            scene_idx=int(scene.idx),
+            filename=file.filename or "",
+            data=data,
+            trim_start=start,
+            trim_end=end,
+        )
+    except ClipUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    scene.asset_source = _USER_UPLOAD
+    scene.asset_ref = str(path)
+    scene.asset_status = _UPLOAD_PENDING
+    scene.approved = False
+    scene.user_edited = True
+    await record_job_event(
+        db,
+        job_id=plan.id,
+        stage="shot-plan",
+        status="clip-uploaded",
+        detail=(
+            f"scene {scene.id} (idx {scene.idx}) clip uploaded "
+            f"({duration:.1f}s) — awaiting approval"
+        ),
+    )
+    if plan.status in ("approved", "done", "failed"):
+        # Changing a scene invalidates a prior plan approval.
+        plan.status = "draft"
+    await db.commit()
+    await db.refresh(scene)
+    return {**_scene_response(scene), "clip_duration_s": round(duration, 2)}
+
+
+@router.post("/shot-plan/{plan_id}/scenes/{scene_id}/approve-upload")
+async def approve_scene_upload(
+    plan_id: str,
+    scene_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_full_access_user),
+):
+    """Per-scene approval of an uploaded clip (same pattern as
+    ``approve-fallback``): only an ``upload-pending`` user-upload
+    scene qualifies; sets ``matched`` + ``approved``."""
+    plan = await _load_shot_plan(db, plan_id, current_user.id)
+    scene = await _load_scene(db, plan, scene_id)
+    if (
+        scene.asset_source != _USER_UPLOAD
+        or scene.asset_status != _UPLOAD_PENDING
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Only a scene with an uploaded clip awaiting approval can be "
+                f"approved (scene {scene_id} is {scene.asset_source}/"
+                f"{scene.asset_status})"
+            ),
+        )
+    scene.asset_status = "matched"
+    scene.approved = True
+    await record_job_event(
+        db,
+        job_id=plan.id,
+        stage="shot-plan",
+        status="upload-approved",
+        detail=f"scene {scene.id} (idx {scene.idx}) uploaded clip approved",
     )
     await db.commit()
     await db.refresh(scene)

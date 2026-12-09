@@ -973,6 +973,8 @@ def test_0003_applies_to_snapshot_copy_and_tables_usable(tmp_path):
     provider, resource) row."""
     from migrations.runner import run_migrations
 
+    if not SNAPSHOT.exists():
+        pytest.skip(f"baseline snapshot not present on this machine: {SNAPSHOT}")
     db_path = tmp_path / "snap.db"
     shutil.copyfile(SNAPSHOT, db_path)
     assert _user_version(db_path) == 0

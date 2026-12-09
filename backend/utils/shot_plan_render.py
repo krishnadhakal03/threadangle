@@ -261,6 +261,40 @@ def _build_local_video_clip(scene_plan, clip_path: Path, run_id: str) -> str:
     return str(upscaled)
 
 
+def _build_user_upload_clip(scene_plan, clip_path: Path, run_id: str) -> str:
+    """Build a scene clip from the user's approved upload (sync — the
+    caller runs it in a thread): crop-to-fill 1080x1920 and cap at the
+    scene length. Raises ``RuntimeError`` (visible failure) when the
+    clip cannot be turned into a scene clip — never a stock fallback."""
+    import subprocess
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    out_dir = backend_dir / "generated_videos" / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"upload_{int(scene_plan.idx)}.mp4"
+    duration = max(1.2, float(scene_plan.end - scene_plan.start))
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(clip_path), "-t", f"{duration:.3f}",
+            "-vf",
+            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
+        ],
+        capture_output=True, text=True, timeout=300,
+    )
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(
+            f"user-upload clip for scene {scene_plan.idx} could not be "
+            f"prepared from {clip_path}"
+        )
+    print(
+        f"[SHOTPLAN_RENDER] user-upload scene {scene_plan.idx} "
+        f"({clip_path} -> {out})"
+    )
+    return str(out)
+
+
 def _generate_hero_clip(scene, run_id: str) -> tuple[str, float, str]:
     """Generate one approved hero scene's clip via Runway (sync — the
     caller runs it in a thread).
@@ -948,6 +982,24 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 )
                 await _record_local_video(
                     factory, batch_id, plan_id, int(s.idx), ref
+                )
+            elif source == "user-upload":
+                # Issue #138: the user's own approved clip. It must
+                # be approved per scene and exist on disk; any problem
+                # is a visible failure naming the scene — never a
+                # silent fall back to stock.
+                ref = (s.asset_ref or "").strip()
+                if not bool(s.approved) or s.asset_status != "matched":
+                    raise RuntimeError(
+                        f"Uploaded clip for scene {s.idx} is not approved"
+                    )
+                if not ref or not Path(ref).is_file():
+                    raise RuntimeError(
+                        f"Uploaded clip for scene {s.idx} is missing: "
+                        f"{ref or '(no asset_ref)'}"
+                    )
+                scene_plan.clip_path = await asyncio.to_thread(
+                    _build_user_upload_clip, scene_plan, Path(ref), run_id
                 )
             elif source == "runway":
                 # Gate 2: the clip was generated (and downloaded)

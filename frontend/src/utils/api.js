@@ -193,6 +193,31 @@ export const api = {
     approveShotPlanFallback: (shotPlanId, sceneId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/approve-fallback`, {
         method: 'POST',
     }),
+    // Issue #138 — upload the user's own clip for one scene (multipart;
+    // no JSON Content-Type so the browser sets the boundary), then
+    // approve it per scene before the plan can be approved.
+    uploadShotPlanSceneClip: async (shotPlanId, sceneId, file, { trimStart, trimEnd } = {}) => {
+        const form = new FormData();
+        form.append('file', file);
+        if (trimStart !== '' && trimStart != null) form.append('trim_start', String(trimStart));
+        if (trimEnd !== '' && trimEnd != null) form.append('trim_end', String(trimEnd));
+        const response = await fetch(`${API_URL}/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/upload-clip`, {
+            method: 'POST',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            body: form,
+        });
+        if (response.status === 401) window.dispatchEvent(new CustomEvent('auth-unauthorized'));
+        const data = await parseResponseBody(response);
+        if (!response.ok) {
+            const err = new Error((typeof data === 'string' ? data : data?.detail) || 'Upload failed');
+            err.status = response.status;
+            throw err;
+        }
+        return data;
+    },
+    approveShotPlanUpload: (shotPlanId, sceneId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/approve-upload`, {
+        method: 'POST',
+    }),
     approveShotPlan: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/approve`, {
         method: 'POST',
     }),
