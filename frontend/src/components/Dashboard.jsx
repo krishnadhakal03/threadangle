@@ -767,6 +767,8 @@ function AIVideoModal({
   const [shotPlanId, setShotPlanId] = useState(null);
   const [planGenerating, setPlanGenerating] = useState(false);
   const [shotPlanError, setShotPlanError] = useState('');
+  // #139: one source per line → the existing `sources` param (max 10).
+  const [sourcesText, setSourcesText] = useState('');
 
   const generateShotPlan = async () => {
     const topic = (form?.topic || form?.niche || '').trim();
@@ -779,12 +781,18 @@ function AIVideoModal({
       setShotPlanError('Pick a hook first (Step 1) — the plan opens with it.');
       return;
     }
+    const sources = sourcesText.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (sources.length > 10) {
+      setShotPlanError('At most 10 sources — remove some and try again.');
+      return;
+    }
     setShotPlanError('');
     setPlanGenerating(true);
     try {
       const data = await api.createCreativePlan({
         topic,
         hook_text: hookText,
+        sources,
         dry_run: form.dryRun !== false,
       });
       if (!data?.shot_plan_id) {
@@ -1255,6 +1263,20 @@ function AIVideoModal({
             <div className="text-sm text-[#E4E4E7] font-semibold mt-1">Turn the topic + hook into an editable shot plan</div>
             <div className="text-xs text-[#8B97B3] mt-1">
               Runs hooks → script → story → visuals → evidence and saves the draft. Review each scene below, approve the plan, then render.
+            </div>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-sources">
+              Sources (optional, one per line, max 10)
+            </label>
+            <textarea
+              id="plan-sources"
+              value={sourcesText}
+              onChange={(e) => setSourcesText(e.target.value)}
+              rows={3}
+              placeholder="e.g. Wu et al., JAMA Network Open 2026"
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7] placeholder-[#52525B]"
+            />
+            <div className="text-[11px] text-[#71717A] mt-1">
+              Claims are checked against these only. A claim with no matching source is flagged for you to review — never cited or cut automatically.
             </div>
             <div className="flex items-center gap-2 mt-3 flex-wrap">
               <button
