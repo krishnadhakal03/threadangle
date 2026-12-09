@@ -1130,6 +1130,8 @@ def evaluate_creative(
     duration_s: float | None = None,
     audio_metrics: dict | None = None,
     caption_words=None,
+    reveals=None,
+    word_timings=None,
 ) -> list[dict]:
     """Run C1–C8 on the Shot Plan (+ audio metrics from T3). Pure
     text/file math — deterministic, no model calls."""
@@ -1272,6 +1274,24 @@ def evaluate_creative(
                        f"every scene is 2–5s ({len(durations)} scenes)",
                        {"scene_durations_s": durations})
             )
+    # C4 (visual-change timing, #141): when reveal timestamps are supplied,
+    # a reveal earlier than its spoken word minus 0.15s flags C4 too.
+    if reveals:
+        from utils.reveal_sync import REVEAL_TOLERANCE_S, check_reveals
+        bad = check_reveals(list(reveals), list(word_timings or caption_words or []))
+        c4 = checks[-1]
+        c4["evidence"] = {**(c4.get("evidence") or {}), "reveals_checked": len(reveals),
+                          "reveal_violations": bad}
+        if bad:
+            early = [f"{v['id']} ({v['early_by_s']}s early)" if v["problem"] == "early"
+                     else f"{v['id']} ({v['problem']})" for v in bad]
+            msg = (f"reveal(s) ahead of the voice by more than {REVEAL_TOLERANCE_S}s: "
+                   + ", ".join(early))
+            was_flag = c4["status"] == "flag"
+            c4["status"] = "flag"
+            c4["score"] = round(min(c4["score"] if c4["score"] is not None else 1.0,
+                                    1.0 - len(bad) / len(reveals)), 3)
+            c4["detail"] = f"{c4['detail']}; {msg}" if was_flag else msg
     # C5 — visual variety: no more than 2 consecutive beats with the
     # same visual treatment (asset_source from the Shot Plan).
     if len(scenes) < 3:
@@ -1426,6 +1446,8 @@ def evaluate_video(
     caption_ass_path=None,
     planned_pauses=None,
     tmp_dir: str | Path | None = None,
+    reveals=None,
+    word_timings=None,
 ) -> dict:
     """Evaluate one rendered video and return the full QA report dict.
 
@@ -1448,6 +1470,8 @@ def evaluate_video(
         duration_s=duration_s if duration_s is not None else planned_duration_s,
         audio_metrics=audio_metrics,
         caption_words=caption_words,
+        reveals=reveals,
+        word_timings=word_timings,
     )
     failed = [c["id"] for c in technical if c["status"] == "fail"]
     flagged = [c["id"] for c in creative if c["status"] == "flag"]
