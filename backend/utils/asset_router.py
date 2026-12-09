@@ -108,6 +108,17 @@ logger = logging.getLogger(__name__)
 #: micro-benchmark passes (registry ``adopted: false`` +
 #: ``WAN_ENABLED`` default ``0``).
 ASSET_SOURCES = ("stock", "local-image", "local-video", "motion-plate", "runway")
+#: Issue #138: the user's own clip, uploaded per scene and approved
+#: per scene. It is NEVER auto-routed (``route_scene`` only preserves
+#: it) — so it is not in ``ASSET_SOURCES`` (the auto-routed tier
+#: order, which existing tests pin) but it IS part of the full enum
+#: below: stock | local-image | local-video | motion-plate | runway |
+#: user-upload.
+USER_UPLOAD_SOURCE = "user-upload"
+ALL_ASSET_SOURCES = ASSET_SOURCES + (USER_UPLOAD_SOURCE,)
+#: asset_status of an uploaded clip awaiting the user's per-scene
+#: approval. Blocks plan approval and render until approved.
+UPLOAD_PENDING_STATUS = "upload-pending"
 #: Scenes that are real generated visuals, not filler plates — they do
 #: NOT count against the motion-plate cap (Gate 5 cap-rule change).
 GENERATED_VISUAL_SOURCES = ("local-image", "local-video")
@@ -505,6 +516,26 @@ async def route_scene(
         "queries_tried": [],
         "fallback_query": None,
     }
+
+    # ── user-upload: the user's own clip is never re-routed ──────────────
+    # A scene the user assigned an uploaded clip to keeps it (and its
+    # pending/approved status) — no stock search, no generation, no
+    # substitution, in dry-run or live.
+    if (
+        str(_field(scene, "asset_source", default="") or "") == USER_UPLOAD_SOURCE
+        and _field(scene, "asset_ref", default=None)
+        and str(_field(scene, "asset_status", default="") or "")
+        in (UPLOAD_PENDING_STATUS, "matched")
+    ):
+        reason = "User-uploaded clip kept as assigned (never re-routed)."
+        return {
+            **base,
+            "asset_source": USER_UPLOAD_SOURCE,
+            "asset_ref": str(_field(scene, "asset_ref")),
+            "asset_status": str(_field(scene, "asset_status")),
+            "reason": reason,
+            "allocation_reason": reason,
+        }
 
     # ── Dry-run: no provider call at all ─────────────────────────────────
     # Dry-run spends $0 and makes zero external calls (the Phase 1

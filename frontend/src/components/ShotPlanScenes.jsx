@@ -20,6 +20,7 @@ const STATUS_STYLE = {
   unmatched: 'bg-red-500/10 text-red-300 border-red-500/30',
   'fallback-proposed': 'bg-amber-500/10 text-amber-300 border-amber-500/30',
   'fallback-approved': 'bg-blue-500/10 text-blue-300 border-blue-500/30',
+  'upload-pending': 'bg-amber-500/10 text-amber-300 border-amber-500/30',
   failed: 'bg-red-500/10 text-red-300 border-red-500/30',
 };
 
@@ -29,6 +30,7 @@ const SOURCE_LABEL = {
   'local-video': 'Local video',
   'motion-plate': 'Motion plate',
   runway: 'Runway AI',
+  'user-upload': 'Your upload',
 };
 
 // Phase 3, Gate 5 — local tiers render on-device, so they cost $0.00.
@@ -41,7 +43,7 @@ const estCostLabel = (scene) => {
   return null;
 };
 
-function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFallback }) {
+function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFallback, onUploadClip, onApproveUpload }) {
   const [narration, setNarration] = useState(scene.narration_text || '');
   const [onScreen, setOnScreen] = useState(scene.on_screen_text || '');
   const [visual, setVisual] = useState(scene.visual_description || '');
@@ -49,6 +51,9 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
   const [assetSource, setAssetSource] = useState(scene.asset_source || 'stock');
   const [assetRef, setAssetRef] = useState(scene.asset_ref || '');
   const [error, setError] = useState('');
+  const [clipFile, setClipFile] = useState(null);
+  const [trimStart, setTrimStart] = useState('');
+  const [trimEnd, setTrimEnd] = useState('');
 
   // Reset the edit buffers when a fresh plan arrives (e.g. after a move).
   useEffect(() => {
@@ -89,6 +94,17 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
       });
     } catch (err) {
       setError(err?.message || 'Could not save the asset.');
+    }
+  };
+
+  const uploadClip = async () => {
+    if (!clipFile) return;
+    setError('');
+    try {
+      await onUploadClip(scene.id, clipFile, { trimStart, trimEnd });
+      setClipFile(null);
+    } catch (err) {
+      setError(err?.message || 'Could not upload the clip.');
     }
   };
 
@@ -200,6 +216,7 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
             <option value="local-video">Local video (Wan)</option>
             <option value="motion-plate">Motion plate</option>
             <option value="runway">Runway AI</option>
+            <option value="user-upload" disabled>Your upload (use the uploader below)</option>
           </select>
         </div>
         <div>
@@ -221,6 +238,38 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
         </button>
       </div>
 
+      <div className="rounded-lg border border-[#30363D] bg-[#0D1117] p-3 space-y-2">
+        <label className="block text-[11px] font-bold text-[#71717A] uppercase tracking-widest">Use your own clip for this scene</label>
+        <div className="grid grid-cols-1 md:grid-cols-[2fr_1fr_1fr_auto] gap-2 items-end">
+          <input
+            type="file"
+            accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
+            onChange={(e) => setClipFile(e.target.files?.[0] || null)}
+            className="w-full text-xs text-[#C9D1D9] file:mr-2 file:rounded-md file:border-0 file:bg-[#21262D] file:px-2 file:py-1.5 file:text-xs file:text-[#E6EDF3]"
+          />
+          <input
+            type="number" min="0" step="0.1" value={trimStart}
+            onChange={(e) => setTrimStart(e.target.value)}
+            placeholder="Trim start (s)"
+            className="w-full bg-[#0D1117] border border-[#30363D] rounded-lg px-3 py-2 text-[#E6EDF3] text-sm outline-none focus:border-[#388bfd]"
+          />
+          <input
+            type="number" min="0" step="0.1" value={trimEnd}
+            onChange={(e) => setTrimEnd(e.target.value)}
+            placeholder="Trim end (s)"
+            className="w-full bg-[#0D1117] border border-[#30363D] rounded-lg px-3 py-2 text-[#E6EDF3] text-sm outline-none focus:border-[#388bfd]"
+          />
+          <button
+            onClick={uploadClip}
+            disabled={busy || !clipFile}
+            className="px-3 py-2 bg-[#1F6FEB] hover:bg-[#388bfd] disabled:opacity-50 rounded-lg text-white text-sm font-semibold"
+          >
+            Upload to scene {scene.idx + 1}
+          </button>
+        </div>
+        <p className="text-[11px] text-[#71717A]">MP4, MOV or WebM, up to 200 MB. The clip is validated and trimmed on upload, and must be approved here before the plan can be approved.</p>
+      </div>
+
       {error && <p className="text-xs text-red-400">{error}</p>}
 
       <div className="flex items-center gap-2 flex-wrap pt-1">
@@ -238,6 +287,15 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
             className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 rounded-lg text-white text-xs font-semibold"
           >
             Approve fallback
+          </button>
+        )}
+        {scene.asset_source === 'user-upload' && scene.asset_status === 'upload-pending' && (
+          <button
+            onClick={() => onApproveUpload(scene.id)}
+            disabled={busy}
+            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 rounded-lg text-white text-xs font-semibold"
+          >
+            Approve uploaded clip
           </button>
         )}
         <span className="flex-1" />
@@ -312,6 +370,10 @@ export default function ShotPlanScenes({ shotPlanId, onPlanChange }) {
     mutate(() => api.moveShotPlanScene(shotPlanId, sceneId, { direction }));
   const approveFallback = (sceneId) =>
     mutate(() => api.approveShotPlanFallback(shotPlanId, sceneId));
+  const uploadClip = (sceneId, file, trim) =>
+    mutate(() => api.uploadShotPlanSceneClip(shotPlanId, sceneId, file, trim));
+  const approveUpload = (sceneId) =>
+    mutate(() => api.approveShotPlanUpload(shotPlanId, sceneId));
 
   if (!shotPlanId) return null;
   if (loading && !plan) {
@@ -387,6 +449,8 @@ export default function ShotPlanScenes({ shotPlanId, onPlanChange }) {
           onSave={saveScene}
           onMove={moveScene}
           onApproveFallback={approveFallback}
+          onUploadClip={uploadClip}
+          onApproveUpload={approveUpload}
         />
       ))}
       {error && <p className="text-xs text-red-400">{error}</p>}

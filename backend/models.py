@@ -479,11 +479,11 @@ class ShotScene(Base):
     visual_description = Column(Text, nullable=True)
     keywords = Column(Text, nullable=True)  # JSON list of strings
     energy = Column(String, nullable=True)
-    asset_source = Column(String, nullable=True)  # stock|local-image|local-video|motion-plate|runway
+    asset_source = Column(String, nullable=True)  # stock|local-image|local-video|motion-plate|runway|user-upload
     asset_ref = Column(Text, nullable=True)  # URL/path, NULL until matched
     asset_status = Column(
         String, nullable=False, default="unmatched"
-    )  # matched|unmatched|fallback-proposed|fallback-approved|failed
+    )  # matched|unmatched|fallback-proposed|fallback-approved|upload-pending|failed
     fallback_reason = Column(Text, nullable=True)
     visual_score = Column(Integer, nullable=True)
     credits_cost = Column(Float, nullable=True, default=0.0)
