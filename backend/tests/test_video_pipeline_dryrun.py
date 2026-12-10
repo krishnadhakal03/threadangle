@@ -224,6 +224,59 @@ class TestSceneQueryCandidates:
         assert any("laptop" in c.lower() for c in candidates)
 
 
+class TestSceneQueryTopicAware:
+    """Regression tests for issue #158: queries derive from scene content, not role labels."""
+
+    BANNED = ("email", "dashboard", "analytics", "invoice", "payment")
+
+    def _scene(self, idx, text, visual="", role="payoff_2", part="body"):
+        scene = ScenePlan(
+            idx=idx, start=float(idx), end=float(idx + 1), part=part,
+            source_text=text, subtitle=text, visual_description=visual,
+            keywords=[], energy="medium",
+        )
+        scene.role_label = role
+        return scene
+
+    def test_chair_stand_scenes_have_no_email_template_queries(self):
+        scenes = [
+            self._scene(2, "Stand up from a chair five times without using your hands",
+                        "person rising from a chair in a living room", role="payoff_1"),
+            self._scene(3, "Seniors who struggle here have weaker leg strength",
+                        "older adult standing up from a chair slowly", role="payoff_2"),
+            self._scene(4, "Time the chair stand test with a stopwatch",
+                        "stopwatch graphic overlay / split-screen", role="payoff_2"),
+            self._scene(5, "Under twelve seconds is a healthy result for your age",
+                        "person finishing a chair stand test", role="payoff_3"),
+        ]
+        for scene in scenes:
+            queries = _scene_query_candidates(scene)
+            assert queries
+            for q in queries:
+                assert not any(b in q.lower() for b in self.BANNED), (scene.idx, q)
+
+    def test_adjacent_same_role_scenes_get_distinct_queries(self):
+        a = self._scene(3, "Seniors who struggle here have weaker leg strength",
+                        "older adult standing up from a chair slowly")
+        b = self._scene(4, "Time the chair stand test with a stopwatch",
+                        "stopwatch graphic overlay / split-screen")
+        qa, qb = _scene_query_candidates(a), _scene_query_candidates(b)
+        assert qa[0] != qb[0]
+        assert set(qa) != set(qb)
+
+    def test_adjacent_empty_text_fallback_scenes_are_distinct(self):
+        qa = _scene_query_candidates(self._scene(3, "", role="payoff_2"))
+        qb = _scene_query_candidates(self._scene(4, "", role="payoff_2"))
+        assert qa != qb
+        assert set(qa) != set(qb)
+
+    def test_empty_text_body_scene_keeps_role_template_fallback(self):
+        queries = _scene_query_candidates(self._scene(3, "", role="payoff_2"))
+        assert "email marketing dashboard analytics screen" in queries
+        queries = _scene_query_candidates(self._scene(0, "", role="payoff_3"))
+        assert "sending invoice payment on laptop screen" in queries
+
+
 # ===========================================================================
 # 5.  scenes_from_rows
 # ===========================================================================

@@ -35,8 +35,31 @@ RAW_DIR = ASSETS_DIR / "raw"
 TEMP_DIR = ASSETS_DIR / "temp"
 CACHE_DIR = ASSETS_DIR / "cache"
 
-FAST_TARGET_W = int(os.getenv("VIDEO_TARGET_W", "1080"))
-FAST_TARGET_H = int(os.getenv("VIDEO_TARGET_H", "1920"))
+
+def _env_float(name: str, default) -> float:
+    """Read a float env var; blank/whitespace/unparseable values fall back to default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+def _env_int(name: str, default) -> int:
+    """Read an int env var; blank/whitespace/unparseable values fall back to default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        return int(default)
+
+
+FAST_TARGET_W = _env_int("VIDEO_TARGET_W", "1080")
+FAST_TARGET_H = _env_int("VIDEO_TARGET_H", "1920")
 FAST_DISABLE_EFFECTS = os.getenv("VIDEO_DISABLE_EFFECTS", "0") == "1"
 
 STOPWORDS = {
@@ -1891,48 +1914,82 @@ def _scene_query_candidates(scene: ScenePlan) -> List[str]:
             )
             scene_specific_prepended = True
 
-        if role == "payoff_1" and not scene_specific_prepended:
-            candidates.extend(
-                [
+        # Scene-derived queries come first (issue #158): build them from the scene's own
+        # text / visual description / keywords. Role templates are a last-resort fallback.
+        derived: List[str] = []
+        if not scene_specific_prepended:
+            # Keep concept-family queries but leave space for scene-specific tokens.
+            for family in matched_families[:2]:
+                derived.extend(family["queries"][:1])
+
+            # Graphic-overlay language ("stopwatch graphic overlay / split-screen") has no
+            # stock equivalent, so strip it from the visual description before deriving words.
+            overlay_noise = {
+                "graphic", "graphics", "overlay", "overlays", "split", "screen", "splitscreen",
+                "text", "animation", "animated", "title", "caption", "captions", "lower", "third",
+            }
+            visual_clean = " ".join(
+                w for w in re.findall(r"[a-zA-Z]{4,}", (scene.visual_description or "").lower())
+                if w not in overlay_noise
+            )
+            scene_specific_words = _extract_meaningful_words(
+                f"{scene.source_text or ''} {visual_clean}",
+                max_words=5,
+            )
+            if scene_specific_words:
+                derived.append(" ".join(scene_specific_words))
+            subtitle_words = _extract_meaningful_words(scene.subtitle or "", max_words=5)
+            if subtitle_words:
+                derived.append(" ".join(subtitle_words))
+
+            raw_keywords = _extract_keywords(
+                scene.source_text or scene.subtitle or "", fallback=scene.keywords or []
+            )
+            for kw in raw_keywords:
+                phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
+                if phrase:
+                    derived.append(phrase)
+            if derived:
+                candidates.extend(derived)
+
+        if not scene_specific_prepended and not derived:
+            role_templates = {
+                "payoff_1": [
                     "person typing on laptop writing email",
                     "creator working on laptop desk typing fast",
                     "writing email on computer screen close up",
-                ]
-            )
-        elif role == "payoff_2" and not scene_specific_prepended:
-            candidates.extend(
-                [
+                ],
+                "payoff_2": [
                     "email marketing dashboard analytics screen",
                     "open rate ctr dashboard screen",
                     "website analytics dashboard on laptop",
-                ]
-            )
-        elif role == "payoff_3" and not scene_specific_prepended:
-            candidates.extend(
-                [
+                ],
+                "payoff_3": [
                     "sending invoice payment on laptop screen",
                     "online payment confirmation on phone",
                     "freelancer invoice paid notification",
-                ]
+                ],
+            }.get(role)
+            if role_templates:
+                # Rotating window (2 of 3) by scene index so adjacent same-role scenes
+                # get distinct query sets, not merely reordered ones.
+                shift = int(getattr(scene, "idx", 0) or 0) % len(role_templates)
+                rotated = role_templates[shift:] + role_templates[:shift]
+                candidates.extend(rotated[:2])
+
+        if scene_specific_prepended:
+            for family in matched_families[:2]:
+                candidates.extend(family["queries"][:1])
+            scene_specific_words = _extract_meaningful_words(
+                f"{scene.source_text or ''} {scene.visual_description or ''}",
+                max_words=5,
             )
-
-        # Keep concept-family queries but leave space for scene-specific tokens so body scenes
-        # don't collapse into identical dashboard queries across multiple beats.
-        for family in matched_families[:2]:
-            candidates.extend(family["queries"][:1])
-
-        scene_specific_words = _extract_meaningful_words(
-            f"{scene.source_text or ''} {scene.visual_description or ''}",
-            max_words=5,
-        )
-        if scene_specific_words:
-            candidates.append(" ".join(scene_specific_words))
-
-        raw_keywords = _extract_keywords(scene.source_text or "", fallback=scene.keywords or [])
-        for kw in raw_keywords:
-            phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
-            if phrase:
-                candidates.append(phrase)
+            if scene_specific_words:
+                candidates.append(" ".join(scene_specific_words))
+            for kw in _extract_keywords(scene.source_text or "", fallback=scene.keywords or []):
+                phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
+                if phrase:
+                    candidates.append(phrase)
 
         part_fallbacks = {
             "body": "specific concept b roll business action",
@@ -2722,7 +2779,7 @@ async def _search_pexels_video(query: str, min_duration: float = 2.0, client: Op
     # A strict token-overlap gate here can accidentally filter *everything* and cause stock-mode failures.
     # Keep default permissive and rely on downstream clip scoring/rejection for relevance.
     strict_relevance = os.getenv("STRICT_SCENE_RELEVANCE", "0") == "1"
-    min_overlap = max(0, int(os.getenv("SCENE_RELEVANCE_MIN_OVERLAP", "0")))
+    min_overlap = max(0, _env_int("SCENE_RELEVANCE_MIN_OVERLAP", "0"))
     learning_intent = bool(query_tokens.intersection({"learn", "learning", "beginner", "guide", "tutorial", "master", "prompt", "course", "study"}))
     off_topic_tokens = {"traffic", "highway", "city", "road", "car", "street", "bridge", "building", "night", "skyline"}
     # Hard irrelevant rejection (deterministic) using Pexels `video.url` slug tokens.
@@ -2802,7 +2859,7 @@ async def _search_pixabay_video(query: str, min_duration: float = 2.0, client: O
     query_tokens = _semantic_tokens(query)
     # Default permissive; downstream clip scoring handles quality/relevance.
     strict_relevance = os.getenv("STRICT_SCENE_RELEVANCE", "0") == "1"
-    min_overlap = max(0, int(os.getenv("SCENE_RELEVANCE_MIN_OVERLAP", "0")))
+    min_overlap = max(0, _env_int("SCENE_RELEVANCE_MIN_OVERLAP", "0"))
 
     best_url = None
     best_score = float("inf")
@@ -2928,7 +2985,7 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
     if mode == 'hybrid':
         mode = 'auto'
     # max_scenes param overrides env (sent by frontend based on scene_mode selection)
-    max_ai_scenes = max_scenes if max_scenes is not None else int(os.getenv("RUNWAYML_MAX_SCENES", "2"))  # hard cap for explicit AI mode
+    max_ai_scenes = max_scenes if max_scenes is not None else _env_int("RUNWAYML_MAX_SCENES", "2")  # hard cap for explicit AI mode
     ai_used = 0
     ai_used_lock = asyncio.Lock()
 
@@ -2989,7 +3046,7 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
                 part = (scene_part or "body").lower()
                 # Stricter brightness floor for hook/cta; looser for body.
                 min_luma_default = "32" if part in {"hook", "cta"} else "26"
-                min_luma = float(os.getenv("STOCK_MIN_LUMA", min_luma_default))
+                min_luma = _env_float("STOCK_MIN_LUMA", min_luma_default)
                 sample_luma = _sample_video_luma(Path(path), sample_points=[0.15, 0.35])
                 if sample_luma < min_luma:
                     print(f"[FETCH] Rejecting dark clip {path} (luma={sample_luma:.1f} < {min_luma})")
@@ -3460,7 +3517,7 @@ def render_thumbnail(video_path: str, title_text: str, output_path: str = None) 
 
     # If frame is too dark, try HF-generated thumbnail background; fallback to local enhancement.
     from PIL import ImageStat
-    min_luma = float(os.getenv("THUMBNAIL_MIN_LUMA", "24"))
+    min_luma = _env_float("THUMBNAIL_MIN_LUMA", "24")
     luma = float(ImageStat.Stat(img.convert("L")).mean[0])
     if luma < min_luma:
         # Gate 5: dry-run makes ZERO hidden probes — the HuggingFace
@@ -3831,7 +3888,7 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
     # Use stronger encoding profile when dark scenes dominate to reduce muddy compression.
     dark_scene_count = 0
     sampled = 0
-    dark_cutoff = float(os.getenv("VIDEO_DARK_SCENE_LUMA", "28"))
+    dark_cutoff = _env_float("VIDEO_DARK_SCENE_LUMA", "28")
     for scene in scenes[:4]:
         src = getattr(scene, "clip_path", None)
         if src and Path(src).exists():
