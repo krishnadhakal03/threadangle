@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../utils/api';
 import ShotPlanScenes from './ShotPlanScenes';
+import ShotPlanEvidence, { flaggedClaims } from './ShotPlanEvidence';
 
 // Phase 2 Gate 4 — creative flow step 3: Shot Plan review → approve → render.
 //
@@ -27,6 +28,7 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
   const [error, setError] = useState('');
   const [blocking, setBlocking] = useState([]);
   const [renderResult, setRenderResult] = useState(null);
+  const [factsAcknowledged, setFactsAcknowledged] = useState(false);
   const pollTimer = useRef(null);
 
   const refreshStatus = async (id) => {
@@ -45,6 +47,7 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
     setError('');
     setBlocking([]);
     setRenderResult(null);
+    setFactsAcknowledged(false);
     if (shotPlanId) refreshStatus(shotPlanId);
     return () => {
       if (pollTimer.current) clearInterval(pollTimer.current);
@@ -111,7 +114,9 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
     }
   };
 
-  const canApprove = plan && plan.status !== 'rendering' && plan.status !== 'approved';
+  // #139: flagged claims must be seen and acknowledged BEFORE approval.
+  const factsPending = flaggedClaims(plan?.evidence_json).length > 0 && !factsAcknowledged;
+  const canApprove = plan && plan.status !== 'rendering' && plan.status !== 'approved' && !factsPending;
   const canRender = plan && plan.status === 'approved';
 
   return (
@@ -155,6 +160,13 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
         <ShotPlanScenes shotPlanId={shotPlanId} onPlanChange={setPlan} />
       </div>
 
+      <ShotPlanEvidence
+        evidence={plan?.evidence_json}
+        acknowledged={factsAcknowledged}
+        onAcknowledge={setFactsAcknowledged}
+        locked={plan?.status === 'approved' || plan?.status === 'rendering'}
+      />
+
       {blocking.length > 0 && (
         <div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
           <p className="text-xs text-red-300 font-semibold">Approval blocked — these scenes still need an asset:</p>
@@ -197,6 +209,9 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
         >
           Refresh status
         </button>
+        {factsPending && plan?.status !== 'approved' && (
+          <span className="text-[11px] text-amber-300">Review the flagged claims above to unlock approval.</span>
+        )}
         {!canRender && plan?.status !== 'rendering' && (
           <span className="text-[11px] text-[#71717A]">
             Render unlocks once the plan is approved — and approval needs every scene matched or its fallback approved.
