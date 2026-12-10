@@ -15,6 +15,7 @@ test_static_clip_render_blocks_export).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -224,19 +225,46 @@ def _rows(session_factory, model, **filters):
     return asyncio.run(_run())
 
 
-def _run_render(session_factory, owner_id, plan_id, audio):
+def _real_word_timings(text: str, total_s: float):
+    """Whisper-shaped REAL timings for ``text``: irregular word
+    durations and gaps, as real speech produces. The #142 T6 rule fails
+    ESTIMATED timings (including uniformly spaced ones), so the
+    happy-path render must supply genuinely-timed words."""
+    words = text.split()
+    weights = [1.0 + ((i * 7) % 5) * 0.35 for i in range(len(words))]
+    unit = total_s / sum(w + 0.3 for w in weights)
+    out, t = [], 0.0
+    for w, wt in zip(words, weights):
+        start = t + 0.3 * unit * ((len(out) * 3) % 4) / 3
+        end = start + wt * unit
+        out.append({"word": w, "start": round(start, 3), "end": round(end, 3)})
+        t = end
+    return out
+
+
+def _run_render(session_factory, owner_id, plan_id, audio, caption_text=None):
     tts = MagicMock(
         return_value=SimpleNamespace(
             audio_file=str(audio), provider="fixture", audio_url=""
         )
     )
-    with (
+    patches = [
         patch.object(shot_plan_render, "generate_voice", tts),
         patch(
             "utils.video_pipeline.fetch_runwayml_clip",
             side_effect=RuntimeError("Runway must never be called"),
         ),
-    ):
+    ]
+    if caption_text is not None:
+        patches.append(
+            patch(
+                "utils.caption_generator._whisper_word_timings",
+                return_value=_real_word_timings(caption_text, 6.0),
+            )
+        )
+    with contextlib.ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
         return asyncio.run(
             shot_plan_render.run_shot_plan_render(
                 plan_id, owner_id, session_factory=session_factory
@@ -280,7 +308,10 @@ def test_render_success_writes_qa_report(scratch_db, tmp_path):
     _, generation_id = _seed_job(session_factory, owner_id, plan_id, clip)
     video_path = None
     try:
-        result = _run_render(session_factory, owner_id, plan_id, audio)
+        result = _run_render(
+            session_factory, owner_id, plan_id, audio,
+            caption_text="CAN YOU PASS YOUR TURN",
+        )
         assert result["status"] == "done", result
         video_path = result["video_file"]
         assert Path(video_path).exists()

@@ -761,7 +761,11 @@ def test_plan_persists_draft_to_shot_plan_tables(scratch_db, monkeypatch):
         assert stored["topic"] == TOPIC
         assert stored["format"] == body["format"]  # config name from the format file
         assert stored["status"] == "draft"
-        assert stored["story_json"] == body["story"]
+        # #142: the selected caption style is persisted in the story dict.
+        assert stored["story_json"] == {
+            **body["story"],
+            "caption_style": "chair_stand",
+        }
         assert stored["evidence_json"] == body["evidence"]
         assert stored["planned_duration_s"] == body["script"]["total_seconds"]
         assert stored["measured_duration_s"] is None

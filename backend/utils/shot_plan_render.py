@@ -611,6 +611,22 @@ async def run_shot_plan_render(
         return {"status": "failed", "error": error}
 
 
+def _plan_caption_style(plan) -> str:
+    """Caption style stored on the plan (story_json); default preset
+    for plans that predate #142."""
+    from utils.caption_generator import DEFAULT_CAPTION_STYLE, resolve_caption_style
+
+    try:
+        story = json.loads(plan.story_json or "null")
+    except (TypeError, ValueError):
+        story = None
+    raw = story.get("caption_style") if isinstance(story, dict) else None
+    try:
+        return resolve_caption_style(raw)
+    except ValueError:
+        return DEFAULT_CAPTION_STYLE
+
+
 async def _render(plan_id: str, user_id: int, factory) -> dict:
     # ── Per-stage instrumentation (Phase 4, Gate 2) ───────────────
     # Every stage below records one row in render_stage_timings
@@ -1071,6 +1087,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 audio_path=audio_path,
                 job_id=stage_job_id,
                 stage_db_path=stage_db_path,
+                caption_style=_plan_caption_style(plan),
             )
         )
         video_path = str(render.get("video_path", "") or "")
@@ -1169,6 +1186,9 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     ],
                     evidence=plan.evidence_json,
                     caption_ass_path=render.get("subtitle_path"),
+                    # Issue #142: the word-timing list reaches T6, not
+                    # just the ASS file. None (no list) stays skipped.
+                    caption_words=render.get("caption_words") or None,
                 )
             except Exception as exc:  # noqa: BLE001 — report, don't fail
                 print(
