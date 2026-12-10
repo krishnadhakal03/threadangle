@@ -57,6 +57,87 @@ _ASS_STYLE = (
     "1"                 # encoding
 )
 
+# ── Caption style presets (Issue #142) ────────────────────────────────────────
+# The form's caption-style selector picks one of these by key. The FIRST
+# entry is the approved chair-stand preset (BodyTruth, approved Dec 9 2026):
+# bold white text + GOLD/AMBER keyword highlight, word-level timings from the
+# voice engine (never proportional guesses), safe zones >=220px top /
+# >=500px bottom of the 1080x1920 frame.
+#
+# ASS colours are &HAABBGGRR. Amber/gold #FFB800 -> &H0000B8FF.
+# Safe zone: PlayResY is 1280 and the video is 1920 tall, so MarginV 500
+# (script px) = 750px real from the bottom edge (>=500 required). Captions
+# are bottom-anchored, max 2 lines of <=4 words, so the top of the text sits
+# far below 220px.
+CAPTION_GOLD_ASS = "&H0000B8FF&"
+CAPTION_SAFE_TOP_PX = 220
+CAPTION_SAFE_BOTTOM_PX = 500
+_VIDEO_H_PX = 1920
+_PLAYRES_H = 1280
+
+_CHAIR_STAND_ASS_STYLE = (
+    "Style: Default,"
+    "Arial,"
+    "62,"
+    "&H00FFFFFF,"       # primary   = white
+    "&H00FFFFFF,"       # secondary = white (no colour sweep; gold is keyword-only)
+    "&H00000000,"       # outline   = black
+    "&H80000000,"       # back
+    "-1,"               # bold
+    "0,0,0,"
+    "100,100,"
+    "0,0,"
+    "1,"
+    "5,"
+    "1,"
+    "2,"                # bottom-centre
+    "30,30,"
+    "500,"              # MarginV 500 @ PlayResY 1280 = 750px real from bottom
+    "1"
+)
+
+CAPTION_STYLE_PRESETS: "dict[str, dict]" = {
+    "chair_stand": {
+        "label": "Chair-stand (bold white + gold keywords)",
+        "description": (
+            "Bold white captions with a gold/amber keyword highlight, "
+            "word-level timings, safe zones >=220px top / >=500px bottom."
+        ),
+        "ass_style": _CHAIR_STAND_ASS_STYLE,
+        "keyword_colour": CAPTION_GOLD_ASS,
+    },
+    "classic": {
+        "label": "Classic (white to yellow karaoke)",
+        "description": "The original yellow karaoke sweep, uppercase Impact.",
+        "ass_style": _ASS_STYLE,
+        "keyword_colour": None,
+    },
+}
+DEFAULT_CAPTION_STYLE = "chair_stand"
+
+
+def list_caption_styles() -> List[dict]:
+    """Presets in display order (chair_stand FIRST) for the form selector."""
+    return [
+        {"key": k, "label": v["label"], "description": v["description"]}
+        for k, v in CAPTION_STYLE_PRESETS.items()
+    ]
+
+
+def resolve_caption_style(name: Optional[str]) -> str:
+    """Normalise a style key. None/blank -> the default preset;
+    an unknown key raises ValueError (never silently substituted)."""
+    key = str(name or "").strip().lower().replace("-", "_")
+    if not key:
+        return DEFAULT_CAPTION_STYLE
+    if key not in CAPTION_STYLE_PRESETS:
+        raise ValueError(
+            f"unknown caption style {name!r}; choose one of "
+            f"{', '.join(CAPTION_STYLE_PRESETS)}"
+        )
+    return key
+
+
 
 def _ass_time(seconds: float) -> str:
     """Convert seconds to ASS timestamp format h:mm:ss.cs"""
@@ -422,7 +503,7 @@ def _estimate_word_timings(
     for word in raw_words:
         # Slightly longer pause after punctuation
         duration = _SECS_PER_WORD * (1.3 if word.rstrip()[-1:] in ".!?" else 1.0)
-        timings.append({"word": word, "start": round(t, 3), "end": round(t + duration, 3)})
+        timings.append({"word": word, "start": round(t, 3), "end": round(t + duration, 3), "estimated": True})
         t += duration
     return timings
 
@@ -452,7 +533,7 @@ def _estimate_word_timings_in_window(
         next_t = min(end, t + duration)
         if idx == len(raw_words) - 1:
             next_t = end
-        timings.append({"word": word, "start": round(t, 3), "end": round(next_t, 3)})
+        timings.append({"word": word, "start": round(t, 3), "end": round(next_t, 3), "estimated": True})
         t = next_t
 
     return timings
@@ -547,7 +628,11 @@ def _choose_emphasis_phrases(text: str, role: str) -> list[str]:
     return out
 
 
-def _karaoke_line_with_emphasis(chunk_timings: List[dict], emphasis_state: dict) -> str:
+def _karaoke_line_with_emphasis(
+    chunk_timings: List[dict],
+    emphasis_state: dict,
+    keyword_colour: Optional[str] = None,
+) -> str:
     """
     Karaoke line renderer that optionally emphasizes one phrase per scene (two for short hook/cta).
 
@@ -556,6 +641,11 @@ def _karaoke_line_with_emphasis(chunk_timings: List[dict], emphasis_state: dict)
     parts = []
     phrases = emphasis_state.get("phrases") or []
     pos = int(emphasis_state.get("pos") or 0)
+    # Keyword highlight: preset colour (gold) when given, else the legacy size bump only.
+    open_tag = (
+        r"{\fs68\1c" + keyword_colour + r"\2c" + keyword_colour + "}"
+        if keyword_colour else r"{\fs68}"
+    )
 
     for item in chunk_timings:
         duration_cs = max(1, int(round((item["end"] - item["start"]) * 100)))
@@ -571,7 +661,7 @@ def _karaoke_line_with_emphasis(chunk_timings: List[dict], emphasis_state: dict)
             if token_norm and token_norm == phrase[pos]:
                 if pos == 0:
                     # Slight emphasis bump (sparse, readable).
-                    prefix = r"{\fs68}"
+                    prefix = open_tag
                 pos += 1
                 if pos >= len(phrase):
                     suffix = r"{\r}"
@@ -580,7 +670,7 @@ def _karaoke_line_with_emphasis(chunk_timings: List[dict], emphasis_state: dict)
             else:
                 # Reset partial match; allow immediate restart on current token.
                 if pos > 0 and token_norm and token_norm == phrase[0]:
-                    prefix = r"{\fs68}"
+                    prefix = open_tag
                     pos = 1
                     if len(phrase) == 1:
                         suffix = r"{\r}"
@@ -600,6 +690,7 @@ def generate_ass_captions(
     text: str,
     audio_path: Optional[str] = None,
     start_offset: float = 0.0,
+    caption_style: Optional[str] = None,
 ) -> str:
     """
     Generate a complete .ass caption file from script text.
@@ -610,6 +701,7 @@ def generate_ass_captions(
 
     Returns the full ASS file content as a string.
     """
+    style_key = resolve_caption_style(caption_style)
     # ── 1. Get word timings ─────────────────────────────────────────────────
     word_timings = None
 
@@ -639,7 +731,7 @@ PlayResY: 1280
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-{_ASS_STYLE}
+{CAPTION_STYLE_PRESETS[style_key]["ass_style"]}
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -671,11 +763,25 @@ def write_ass_file(text: str, path: Path, audio_path: Optional[str] = None, star
     return path
 
 
-def generate_ass_from_scenes(scenes: list, audio_path: Optional[str] = None) -> str:
+def generate_ass_from_scenes(
+    scenes: list,
+    audio_path: Optional[str] = None,
+    caption_style: Optional[str] = None,
+    timing_info: Optional[dict] = None,
+) -> str:
     """
     Build an ASS file from a list of ScenePlan objects.
     Each scene's subtitle text is timed to the scene window.
+
+    ``caption_style`` selects a preset from CAPTION_STYLE_PRESETS (None ->
+    the default chair-stand preset). ``timing_info``, when a dict, is filled
+    with ``words`` (every caption word with absolute start/end; words whose
+    timing was ESTIMATED carry ``"estimated": True``), ``timing_source``
+    ("whisper" | "estimated" | "mixed" | "none") and ``caption_style``.
     """
+    style_key = resolve_caption_style(caption_style)
+    keyword_colour = CAPTION_STYLE_PRESETS[style_key]["keyword_colour"]
+    collected_words: list[dict] = []
     header = f"""[Script Info]
 Title: Threadforge Dynamic Captions
 ScriptType: v4.00+
@@ -686,11 +792,11 @@ PlayResY: 1280
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-{_ASS_STYLE}
+{CAPTION_STYLE_PRESETS[style_key]["ass_style"]}
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-    """
+"""
     all_word_timings: Optional[List[dict]] = None
     next_word_index = 0
     whisper_used = False
@@ -818,6 +924,8 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
                 f"fallback_reason={scene_fallback_reason or 'ESTIMATION'}"
             )
 
+        collected_words.extend(dict(w) for w in word_timings)
+
         # Emphasis selection is display-only and sparse (at most one phrase per scene,
         # hook/cta may use up to two only if very short).
         emphasis_phrases = _choose_emphasis_phrases(text, role=scene_role)
@@ -859,7 +967,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             if chunk_end <= chunk_start:
                 chunk_end = chunk_start + 0.3
             karaoke_text = (
-                _karaoke_line_with_emphasis(chunk, emphasis_state)
+                _karaoke_line_with_emphasis(chunk, emphasis_state, keyword_colour)
                 if (emphasis_state.get("phrases") or []) else _karaoke_line(chunk)
             )
             lines.append(
@@ -877,6 +985,17 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         f"fallback_scenes={fallback_scenes} "
         f"avg_confidence={(sum(confidence_values) / max(1, len(confidence_values))):.2f}"
     )
+
+    if timing_info is not None:
+        n_est = sum(1 for w in collected_words if w.get("estimated"))
+        timing_info["words"] = collected_words
+        timing_info["caption_style"] = style_key
+        timing_info["timing_source"] = (
+            "none" if not collected_words
+            else "estimated" if n_est == len(collected_words)
+            else "mixed" if n_est
+            else "whisper"
+        )
 
     return header + "\n".join(lines) + "\n"
 

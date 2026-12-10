@@ -203,6 +203,23 @@ def _fixture_beats() -> list[dict]:
     ]
 
 
+def _real_word_timings(text: str, total_s: float):
+    """Whisper-shaped REAL timings for ``text``: irregular word
+    durations and gaps, no ``estimated`` flag (same shape as the helper
+    in test_qa_report.py). The #142 T6 rule fails ESTIMATED timings,
+    including uniformly spaced ones."""
+    words = text.split()
+    weights = [1.0 + ((i * 7) % 5) * 0.35 for i in range(len(words))]
+    unit = total_s / sum(w + 0.3 for w in weights)
+    out, t = [], 0.0
+    for w, wt in zip(words, weights):
+        start = t + 0.3 * unit * ((len(out) * 3) % 4) / 3
+        end = start + wt * unit
+        out.append({"word": w, "start": round(start, 3), "end": round(end, 3)})
+        t = end
+    return out
+
+
 def _stock_hit(query: str) -> bool:
     """Mocked stock search rule: a hit for every query EXCEPT the
     CTA scene's — its queries start with "sleep" (its first body
@@ -289,8 +306,24 @@ def test_phase4_e2e_chair_stand_ffmpeg_only_with_qa_report(
 
     app = _make_app(override_get_db, owner_id)
     video_path = None
+    # Filled once the plan exists (after the hook edit): the full,
+    # in-order subtitle text of every scene. The Whisper mock below is
+    # in the OUTER with-block because the render is async and runs
+    # after the POST returns; it must FULLY match every scene's
+    # subtitle tokens or the aligner falls back to estimated timings.
+    whisper_state = {"text": "", "total_s": 0.0}
+
+    def _fake_whisper(audio_path, start_offset=0.0):
+        return _real_word_timings(
+            whisper_state["text"], whisper_state["total_s"]
+        )
+
     try:
         with (
+            patch(
+                "utils.caption_generator._whisper_word_timings",
+                side_effect=_fake_whisper,
+            ),
             patch(
                 "routes.creative.generate_hooks_with_claude", mock_hooks
             ),
@@ -399,6 +432,18 @@ def test_phase4_e2e_chair_stand_ffmpeg_only_with_qa_report(
                 f"/api/creative/shot-plan/{plan_id}/approve"
             )
             assert approved.status_code == 200, approved.text
+
+            # Whisper mock words = every scene's subtitle
+            # (on_screen_text or narration_text), in scene order.
+            final_scenes = client.get(
+                f"/api/creative/shot-plan/{plan_id}"
+            ).json()["scenes"]
+            whisper_state["text"] = " ".join(
+                str(s.get("on_screen_text") or s.get("narration_text") or "")
+                .strip()
+                for s in final_scenes
+            )
+            whisper_state["total_s"] = float(planned)
 
             # ── 4. render (TTS = fixture audio) ─────────────────
             audio = _make_audio(

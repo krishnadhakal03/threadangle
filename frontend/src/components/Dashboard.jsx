@@ -769,6 +769,14 @@ function AIVideoModal({
   const [shotPlanError, setShotPlanError] = useState('');
   // #139: one source per line → the existing `sources` param (max 10).
   const [sourcesText, setSourcesText] = useState('');
+  // Issue #142 — caption style preset. Keys match the backend's
+  // CAPTION_STYLE_PRESETS; the approved chair-stand preset is FIRST
+  // (and the default).
+  const CAPTION_STYLE_OPTIONS = [
+    { key: 'chair_stand', label: 'Chair-stand — bold white + gold keywords (safe zones ≥220px top / ≥500px bottom)' },
+    { key: 'classic', label: 'Classic — white to yellow karaoke' },
+  ];
+  const [captionStyle, setCaptionStyle] = useState(CAPTION_STYLE_OPTIONS[0].key);
 
   const generateShotPlan = async () => {
     const topic = (form?.topic || form?.niche || '').trim();
@@ -793,6 +801,7 @@ function AIVideoModal({
         topic,
         hook_text: hookText,
         sources,
+        caption_style: captionStyle,
         dry_run: form.dryRun !== false,
       });
       if (!data?.shot_plan_id) {
@@ -1278,6 +1287,19 @@ function AIVideoModal({
             <div className="text-[11px] text-[#71717A] mt-1">
               Claims are checked against these only. A claim with no matching source is flagged for you to review — never cited or cut automatically.
             </div>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-caption-style">
+              Caption style
+            </label>
+            <select
+              id="plan-caption-style"
+              value={captionStyle}
+              onChange={(e) => setCaptionStyle(e.target.value)}
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7]"
+            >
+              {CAPTION_STYLE_OPTIONS.map((o) => (
+                <option key={o.key} value={o.key}>{o.label}</option>
+              ))}
+            </select>
             <div className="flex items-center gap-2 mt-3 flex-wrap">
               <button
                 onClick={generateShotPlan}

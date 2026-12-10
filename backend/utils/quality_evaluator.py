@@ -539,6 +539,18 @@ def _validate_caption_words(words, duration_s: float | None) -> tuple[bool, str,
                 f"duration ({duration_s:.2f}s)",
                 {"bad_word_idx": i},
             )
+        if w.get("estimated"):
+            # Issue #142: the estimation fallback marks its words; they
+            # are guessed, never real voice-engine timestamps, so they
+            # must not pass T6 as if they were.
+            return (
+                False,
+                f"caption word {i} ({w.get('word', '?')!r}) has an ESTIMATED "
+                "timing (Whisper unavailable or alignment failed) — T6 "
+                "requires real word-level timestamps",
+                {"words": len(words), "estimated_word_idx": i,
+                 "estimated_words": sum(1 for x in words if isinstance(x, dict) and x.get("estimated"))},
+            )
         starts.append(start)
     for i in range(1, len(starts)):
         if starts[i] < starts[i - 1] - 0.001:

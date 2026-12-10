@@ -3353,14 +3353,17 @@ def _srt_timestamp(sec: float) -> str:
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-def _write_ass(scenes: List[ScenePlan], path: Path, audio_path: Optional[str] = None):
+def _write_ass(scenes: List[ScenePlan], path: Path, audio_path: Optional[str] = None,
+               caption_style: Optional[str] = None, timing_info: Optional[dict] = None):
     """Generate MrBeast/TikTok-style ASS captions from scene list."""
     try:
         from utils.caption_generator import generate_ass_from_scenes, _ASS_STYLE  # type: ignore
     except Exception:
         # When invoked from repo root (e.g. scripts/tests), the module path is backend.utils.*
         from backend.utils.caption_generator import generate_ass_from_scenes, _ASS_STYLE  # type: ignore
-    content = generate_ass_from_scenes(scenes, audio_path=audio_path)
+    content = generate_ass_from_scenes(
+        scenes, audio_path=audio_path, caption_style=caption_style, timing_info=timing_info
+    )
 
     dialogue_count = content.count("Dialogue:")
     if dialogue_count <= 0:
@@ -3681,7 +3684,7 @@ def _timed_assemble(fn):
 
 
 @_timed_assemble
-def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
+def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None, caption_style: str | None = None) -> Dict[str, str]:
     """
     ffmpeg-native assembly — no moviepy.
 
@@ -3712,7 +3715,8 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
     if not valid:
         raise RuntimeError("Failed to assemble video: no valid source clips.")
 
-    _write_ass(scenes, ass_path, audio_path=audio_path)
+    caption_info: dict = {}
+    _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
 
     cmd: list[str] = ["ffmpeg", "-y"]
     filter_parts: list[str] = []
@@ -3775,13 +3779,16 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
     return {
         "video_path": str(final_path),
         "subtitle_path": str(ass_path),
+        "caption_style": caption_info.get("caption_style"),
+        "caption_words": caption_info.get("words") or [],
+        "caption_timing_source": caption_info.get("timing_source"),
         "thumbnail_path": thumbnail_path,
         "ffmpeg_error": None,
         "assembler": "ffmpeg",
     }
 
 
-def assemble_video(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
+def assemble_video(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None, caption_style: str | None = None) -> Dict[str, str]:
     """
     Dispatcher: ffmpeg-native fast path by default (5-20x faster, far less RAM).
     Falls back to the moviepy path on failure, or when VIDEO_ASSEMBLER=moviepy.
@@ -3792,14 +3799,14 @@ def assemble_video(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_pa
     """
     if os.getenv("VIDEO_ASSEMBLER", "ffmpeg").lower() == "ffmpeg":
         try:
-            return assemble_video_ffmpeg(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path)
+            return assemble_video_ffmpeg(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path, caption_style=caption_style)
         except Exception as e:
             print(f"[VIDEO] ffmpeg fast-path failed ({e}); falling back to moviepy")
-    return _assemble_video_moviepy(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path)
+    return _assemble_video_moviepy(scenes, run_id, fps=fps, audio_path=audio_path, job_id=job_id, stage_db_path=stage_db_path, caption_style=caption_style)
 
 
 @_timed_assemble
-def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None) -> Dict[str, str]:
+def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30, audio_path: str = None, *, job_id: str | None = None, stage_db_path=None, caption_style: str | None = None) -> Dict[str, str]:
     ass_path = TEMP_DIR / f"{run_id}.ass"
     final_path = ASSETS_DIR / f"{run_id}.mp4"
 
@@ -3883,7 +3890,8 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
     if not clips:
         raise RuntimeError(f"Failed to assemble video: no valid source clips. Invalid clips: {invalid_clips}")
 
-    _write_ass(scenes, ass_path, audio_path=audio_path)
+    caption_info: dict = {}
+    _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
 
     # Use stronger encoding profile when dark scenes dominate to reduce muddy compression.
     dark_scene_count = 0
@@ -4006,6 +4014,9 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
     return {
         "video_path": str(final_path),
         "subtitle_path": str(ass_path),
+        "caption_style": caption_info.get("caption_style"),
+        "caption_words": caption_info.get("words") or [],
+        "caption_timing_source": caption_info.get("timing_source"),
         "thumbnail_path": thumbnail_path,
         "ffmpeg_error": ffmpeg_error,
     }

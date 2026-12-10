@@ -147,6 +147,11 @@ from utils.story_analyzer import (
 )
 from utils.tts_calibration import get_calibration
 from utils.shot_plan_render import run_shot_plan_render
+from utils.caption_generator import (
+    DEFAULT_CAPTION_STYLE,
+    list_caption_styles,
+    resolve_caption_style,
+)
 from utils.visual_director import build_shot_plan
 from utils.evidence_director import direct_evidence
 from utils.quality_evaluator import apply_override, report_from_json
@@ -842,6 +847,28 @@ def _parse_routing_options(payload: dict) -> tuple[float, Any]:
     return budget, set(hero_scenes)
 
 
+def _plan_caption_style(plan) -> str:
+    """The caption style stored with a plan (default preset for plans
+    created before #142)."""
+    try:
+        story = json.loads(plan.story_json or "null")
+    except (TypeError, ValueError):
+        story = None
+    raw = story.get("caption_style") if isinstance(story, dict) else None
+    try:
+        return resolve_caption_style(raw)
+    except ValueError:
+        return DEFAULT_CAPTION_STYLE
+
+
+@router.get("/caption-styles")
+async def get_caption_styles(
+    current_user: User = Depends(require_full_access_user),
+):
+    """Caption style presets for the form selector (chair-stand first)."""
+    return {"default": DEFAULT_CAPTION_STYLE, "styles": list_caption_styles()}
+
+
 @router.post("/plan")
 @limiter.limit(PLAN_RATE_LIMIT)
 async def create_plan(
@@ -898,6 +925,14 @@ async def create_plan(
     if script_seed is not None:
         script_seed = str(script_seed)
     sources = _validate_sources(payload)
+    # Issue #142: caption style preset chosen on the form. Validated
+    # here (400 on an unknown key, before any Claude spend); stored on
+    # the plan and read by the render worker, so it reaches the burned
+    # captions.
+    try:
+        caption_style = resolve_caption_style(payload.get("caption_style"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Gate 5: validate the router options BEFORE any Claude call is
     # spent — a malformed budget / hero list is a 400, not a wasted
     # chain run.
@@ -1082,7 +1117,10 @@ async def create_plan(
             else None
         ),
         generation_id=generation_id,
-        story=story,
+        story=(
+            {**story, "caption_style": caption_style}
+            if isinstance(story, dict) else story
+        ),
         evidence=evidence,
         directed_scenes=shot_plan["scenes"],
         planned_duration_s=float(script_plan["total_seconds"]),
@@ -2044,6 +2082,7 @@ async def render_shot_plan(
                 "format": plan.format,
                 "story": json.loads(plan.story_json or "null"),
                 "evidence": json.loads(plan.evidence_json or "null"),
+                "caption_style": _plan_caption_style(plan),
                 "planned_duration_s": plan.planned_duration_s,
                 "scenes": scene_dicts,
             }
