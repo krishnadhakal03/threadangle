@@ -1914,48 +1914,82 @@ def _scene_query_candidates(scene: ScenePlan) -> List[str]:
             )
             scene_specific_prepended = True
 
-        if role == "payoff_1" and not scene_specific_prepended:
-            candidates.extend(
-                [
+        # Scene-derived queries come first (issue #158): build them from the scene's own
+        # text / visual description / keywords. Role templates are a last-resort fallback.
+        derived: List[str] = []
+        if not scene_specific_prepended:
+            # Keep concept-family queries but leave space for scene-specific tokens.
+            for family in matched_families[:2]:
+                derived.extend(family["queries"][:1])
+
+            # Graphic-overlay language ("stopwatch graphic overlay / split-screen") has no
+            # stock equivalent, so strip it from the visual description before deriving words.
+            overlay_noise = {
+                "graphic", "graphics", "overlay", "overlays", "split", "screen", "splitscreen",
+                "text", "animation", "animated", "title", "caption", "captions", "lower", "third",
+            }
+            visual_clean = " ".join(
+                w for w in re.findall(r"[a-zA-Z]{4,}", (scene.visual_description or "").lower())
+                if w not in overlay_noise
+            )
+            scene_specific_words = _extract_meaningful_words(
+                f"{scene.source_text or ''} {visual_clean}",
+                max_words=5,
+            )
+            if scene_specific_words:
+                derived.append(" ".join(scene_specific_words))
+            subtitle_words = _extract_meaningful_words(scene.subtitle or "", max_words=5)
+            if subtitle_words:
+                derived.append(" ".join(subtitle_words))
+
+            raw_keywords = _extract_keywords(
+                scene.source_text or scene.subtitle or "", fallback=scene.keywords or []
+            )
+            for kw in raw_keywords:
+                phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
+                if phrase:
+                    derived.append(phrase)
+            if derived:
+                candidates.extend(derived)
+
+        if not scene_specific_prepended and not derived:
+            role_templates = {
+                "payoff_1": [
                     "person typing on laptop writing email",
                     "creator working on laptop desk typing fast",
                     "writing email on computer screen close up",
-                ]
-            )
-        elif role == "payoff_2" and not scene_specific_prepended:
-            candidates.extend(
-                [
+                ],
+                "payoff_2": [
                     "email marketing dashboard analytics screen",
                     "open rate ctr dashboard screen",
                     "website analytics dashboard on laptop",
-                ]
-            )
-        elif role == "payoff_3" and not scene_specific_prepended:
-            candidates.extend(
-                [
+                ],
+                "payoff_3": [
                     "sending invoice payment on laptop screen",
                     "online payment confirmation on phone",
                     "freelancer invoice paid notification",
-                ]
+                ],
+            }.get(role)
+            if role_templates:
+                # Rotating window (2 of 3) by scene index so adjacent same-role scenes
+                # get distinct query sets, not merely reordered ones.
+                shift = int(getattr(scene, "idx", 0) or 0) % len(role_templates)
+                rotated = role_templates[shift:] + role_templates[:shift]
+                candidates.extend(rotated[:2])
+
+        if scene_specific_prepended:
+            for family in matched_families[:2]:
+                candidates.extend(family["queries"][:1])
+            scene_specific_words = _extract_meaningful_words(
+                f"{scene.source_text or ''} {scene.visual_description or ''}",
+                max_words=5,
             )
-
-        # Keep concept-family queries but leave space for scene-specific tokens so body scenes
-        # don't collapse into identical dashboard queries across multiple beats.
-        for family in matched_families[:2]:
-            candidates.extend(family["queries"][:1])
-
-        scene_specific_words = _extract_meaningful_words(
-            f"{scene.source_text or ''} {scene.visual_description or ''}",
-            max_words=5,
-        )
-        if scene_specific_words:
-            candidates.append(" ".join(scene_specific_words))
-
-        raw_keywords = _extract_keywords(scene.source_text or "", fallback=scene.keywords or [])
-        for kw in raw_keywords:
-            phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
-            if phrase:
-                candidates.append(phrase)
+            if scene_specific_words:
+                candidates.append(" ".join(scene_specific_words))
+            for kw in _extract_keywords(scene.source_text or "", fallback=scene.keywords or []):
+                phrase = _VISUAL_KEYWORD_MAP.get(kw.lower())
+                if phrase:
+                    candidates.append(phrase)
 
         part_fallbacks = {
             "body": "specific concept b roll business action",
