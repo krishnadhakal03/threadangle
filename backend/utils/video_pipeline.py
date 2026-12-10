@@ -35,8 +35,31 @@ RAW_DIR = ASSETS_DIR / "raw"
 TEMP_DIR = ASSETS_DIR / "temp"
 CACHE_DIR = ASSETS_DIR / "cache"
 
-FAST_TARGET_W = int(os.getenv("VIDEO_TARGET_W", "1080"))
-FAST_TARGET_H = int(os.getenv("VIDEO_TARGET_H", "1920"))
+
+def _env_float(name: str, default) -> float:
+    """Read a float env var; blank/whitespace/unparseable values fall back to default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+def _env_int(name: str, default) -> int:
+    """Read an int env var; blank/whitespace/unparseable values fall back to default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        return int(default)
+
+
+FAST_TARGET_W = _env_int("VIDEO_TARGET_W", "1080")
+FAST_TARGET_H = _env_int("VIDEO_TARGET_H", "1920")
 FAST_DISABLE_EFFECTS = os.getenv("VIDEO_DISABLE_EFFECTS", "0") == "1"
 
 STOPWORDS = {
@@ -2722,7 +2745,7 @@ async def _search_pexels_video(query: str, min_duration: float = 2.0, client: Op
     # A strict token-overlap gate here can accidentally filter *everything* and cause stock-mode failures.
     # Keep default permissive and rely on downstream clip scoring/rejection for relevance.
     strict_relevance = os.getenv("STRICT_SCENE_RELEVANCE", "0") == "1"
-    min_overlap = max(0, int(os.getenv("SCENE_RELEVANCE_MIN_OVERLAP", "0")))
+    min_overlap = max(0, _env_int("SCENE_RELEVANCE_MIN_OVERLAP", "0"))
     learning_intent = bool(query_tokens.intersection({"learn", "learning", "beginner", "guide", "tutorial", "master", "prompt", "course", "study"}))
     off_topic_tokens = {"traffic", "highway", "city", "road", "car", "street", "bridge", "building", "night", "skyline"}
     # Hard irrelevant rejection (deterministic) using Pexels `video.url` slug tokens.
@@ -2802,7 +2825,7 @@ async def _search_pixabay_video(query: str, min_duration: float = 2.0, client: O
     query_tokens = _semantic_tokens(query)
     # Default permissive; downstream clip scoring handles quality/relevance.
     strict_relevance = os.getenv("STRICT_SCENE_RELEVANCE", "0") == "1"
-    min_overlap = max(0, int(os.getenv("SCENE_RELEVANCE_MIN_OVERLAP", "0")))
+    min_overlap = max(0, _env_int("SCENE_RELEVANCE_MIN_OVERLAP", "0"))
 
     best_url = None
     best_score = float("inf")
@@ -2928,7 +2951,7 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
     if mode == 'hybrid':
         mode = 'auto'
     # max_scenes param overrides env (sent by frontend based on scene_mode selection)
-    max_ai_scenes = max_scenes if max_scenes is not None else int(os.getenv("RUNWAYML_MAX_SCENES", "2"))  # hard cap for explicit AI mode
+    max_ai_scenes = max_scenes if max_scenes is not None else _env_int("RUNWAYML_MAX_SCENES", "2")  # hard cap for explicit AI mode
     ai_used = 0
     ai_used_lock = asyncio.Lock()
 
@@ -2989,7 +3012,7 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
                 part = (scene_part or "body").lower()
                 # Stricter brightness floor for hook/cta; looser for body.
                 min_luma_default = "32" if part in {"hook", "cta"} else "26"
-                min_luma = float(os.getenv("STOCK_MIN_LUMA", min_luma_default))
+                min_luma = _env_float("STOCK_MIN_LUMA", min_luma_default)
                 sample_luma = _sample_video_luma(Path(path), sample_points=[0.15, 0.35])
                 if sample_luma < min_luma:
                     print(f"[FETCH] Rejecting dark clip {path} (luma={sample_luma:.1f} < {min_luma})")
@@ -3460,7 +3483,7 @@ def render_thumbnail(video_path: str, title_text: str, output_path: str = None) 
 
     # If frame is too dark, try HF-generated thumbnail background; fallback to local enhancement.
     from PIL import ImageStat
-    min_luma = float(os.getenv("THUMBNAIL_MIN_LUMA", "24"))
+    min_luma = _env_float("THUMBNAIL_MIN_LUMA", "24")
     luma = float(ImageStat.Stat(img.convert("L")).mean[0])
     if luma < min_luma:
         # Gate 5: dry-run makes ZERO hidden probes — the HuggingFace
@@ -3831,7 +3854,7 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
     # Use stronger encoding profile when dark scenes dominate to reduce muddy compression.
     dark_scene_count = 0
     sampled = 0
-    dark_cutoff = float(os.getenv("VIDEO_DARK_SCENE_LUMA", "28"))
+    dark_cutoff = _env_float("VIDEO_DARK_SCENE_LUMA", "28")
     for scene in scenes[:4]:
         src = getattr(scene, "clip_path", None)
         if src and Path(src).exists():
