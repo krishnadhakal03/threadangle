@@ -251,7 +251,10 @@ async def _generate(
         raise RuntimeError("edge-tts received no speakable text")
 
     proxy = _resolve_proxy()
-    connect_timeout = _env_int("EDGE_TTS_CONNECT_TIMEOUT_S", 10)
+    # 60s default: behind an approval-gated egress proxy the connect
+    # can legitimately wait on a human tap; 10s timed out twice in
+    # live renders (Dec 11, 2026) and silently degraded the voice.
+    connect_timeout = _env_int("EDGE_TTS_CONNECT_TIMEOUT_S", 60)
     receive_timeout = _env_int("EDGE_TTS_RECEIVE_TIMEOUT_S", 30)
     route = _safe_proxy_label(proxy)
 
@@ -262,21 +265,29 @@ async def _generate(
     # means no chain anywhere carries the secret.
     failure: str | None = None
     audio = b""
-    try:
-        parts = []
-        for chunk in chunks:
-            parts.append(
-                await _synthesize_chunk(
-                    chunk,
-                    config,
-                    proxy=proxy,
-                    connect_timeout=connect_timeout,
-                    receive_timeout=receive_timeout,
+    # One retry on TimeoutError: a timed-out first connect (approval
+    # gate, cold proxy) usually succeeds immediately after, and the
+    # fallback chain's next voice is audibly worse.
+    for attempt in range(2):
+        try:
+            parts = []
+            for chunk in chunks:
+                parts.append(
+                    await _synthesize_chunk(
+                        chunk,
+                        config,
+                        proxy=proxy,
+                        connect_timeout=connect_timeout,
+                        receive_timeout=receive_timeout,
+                    )
                 )
-            )
-        audio = b"".join(parts)
-    except Exception as exc:  # noqa: BLE001 — class name only, see above
-        failure = type(exc).__name__
+            audio = b"".join(parts)
+            failure = None
+            break
+        except Exception as exc:  # noqa: BLE001 — class name only, see above
+            failure = type(exc).__name__
+            if failure != "TimeoutError" or attempt == 1:
+                break
     if failure is not None:
         raise RuntimeError(
             f"edge-tts synthesis failed ({failure}; "
