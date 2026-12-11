@@ -29,12 +29,38 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
   const [blocking, setBlocking] = useState([]);
   const [renderResult, setRenderResult] = useState(null);
   const [factsAcknowledged, setFactsAcknowledged] = useState(false);
+  // #143: explicit opt-out for a requested-but-missing AI hook clip.
+  const [noHookAcknowledged, setNoHookAcknowledged] = useState(false);
+  const [qa, setQa] = useState(null);
+  const [qaNote, setQaNote] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [exportBlockedDetail, setExportBlockedDetail] = useState('');
+  const [overrideReason, setOverrideReason] = useState('');
+  const [exporting, setExporting] = useState(false);
   const pollTimer = useRef(null);
+
+  // Issue #145: QA report for a finished render. 404 means "no report
+  // yet" — a note, never an error banner.
+  const fetchQa = async (id) => {
+    try {
+      const data = await api.getShotPlanQaReport(id || shotPlanId);
+      setQa(data?.qa_report || null);
+      setQaNote('');
+    } catch (err) {
+      if (err?.status === 404) {
+        setQa(null);
+        setQaNote('No QA report yet.');
+      } else {
+        setQaNote(`Could not load the QA report: ${err?.message || 'unknown error'}`);
+      }
+    }
+  };
 
   const refreshStatus = async (id) => {
     try {
       const data = await api.getShotPlanStatus(id || shotPlanId);
       setStatus(data);
+      if (data?.status === 'done') fetchQa(id || shotPlanId);
       return data;
     } catch {
       return null;
@@ -48,6 +74,11 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
     setBlocking([]);
     setRenderResult(null);
     setFactsAcknowledged(false);
+    setQa(null);
+    setQaNote('');
+    setExportError('');
+    setExportBlockedDetail('');
+    setOverrideReason('');
     if (shotPlanId) refreshStatus(shotPlanId);
     return () => {
       if (pollTimer.current) clearInterval(pollTimer.current);
@@ -83,7 +114,7 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
     setError('');
     setBlocking([]);
     try {
-      const updated = await api.approveShotPlan(shotPlanId);
+      const updated = await api.approveShotPlan(shotPlanId, { acknowledgeNoHook: noHookAcknowledged });
       setPlan(updated);
     } catch (err) {
       // The server's 400 carries the blocking scene list — show it.
@@ -114,9 +145,54 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
     }
   };
 
+  const generationId = status?.generation_id || plan?.generation_id || null;
+  const renderDone = status?.status === 'done';
+  const exportBlocked = Boolean(qa?.export_blocked) && Boolean(qa?.technical_failed?.length) && !qa?.overridden_by;
+
+  const exportBundle = async () => {
+    if (!generationId) return;
+    setExporting(true);
+    setExportError('');
+    try {
+      await api.downloadExportBundle(generationId);
+      setExportBlockedDetail('');
+    } catch (err) {
+      if (err?.status === 409) {
+        setExportBlockedDetail(err.message);
+        fetchQa();
+      } else {
+        setExportError(err?.message || 'Export failed.');
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const overrideAndExport = async () => {
+    if (!overrideReason.trim()) {
+      setExportError('Enter a reason to override the QA block.');
+      return;
+    }
+    setExporting(true);
+    setExportError('');
+    try {
+      await api.overrideShotPlanQa(shotPlanId, overrideReason.trim());
+      await fetchQa();
+      setExportBlockedDetail('');
+    } catch (err) {
+      setExportError(err?.message || 'Could not record the override.');
+      setExporting(false);
+      return;
+    }
+    setExporting(false);
+    await exportBundle();
+  };
+
   // #139: flagged claims must be seen and acknowledged BEFORE approval.
   const factsPending = flaggedClaims(plan?.evidence_json).length > 0 && !factsAcknowledged;
-  const canApprove = plan && plan.status !== 'rendering' && plan.status !== 'approved' && !factsPending;
+  const hookMissing = Boolean(plan?.hook_status?.requested && !plan?.hook_status?.satisfied);
+  const canApprove = plan && plan.status !== 'rendering' && plan.status !== 'approved' && !factsPending
+    && (!hookMissing || noHookAcknowledged);
   const canRender = plan && plan.status === 'approved';
 
   return (
@@ -167,6 +243,26 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
         locked={plan?.status === 'approved' || plan?.status === 'rendering'}
       />
 
+      {hookMissing && plan?.status !== 'approved' && plan?.status !== 'rendering' && (
+        <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
+          <p className="text-xs text-amber-300 font-semibold">You asked for an AI hook clip, but scene 1 doesn't have one.</p>
+          <p className="text-xs text-amber-200/80 mt-1">
+            Either upload your AI hook clip to scene 1 (and approve the upload), or render without it.
+            Runway generation is not triggered from this form.
+          </p>
+          <label className="flex items-start gap-2 mt-2 text-xs text-amber-100" htmlFor="no-hook-ack">
+            <input
+              id="no-hook-ack"
+              type="checkbox"
+              checked={noHookAcknowledged}
+              onChange={(e) => setNoHookAcknowledged(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>Render without AI hook clip</span>
+          </label>
+        </div>
+      )}
+
       {blocking.length > 0 && (
         <div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
           <p className="text-xs text-red-300 font-semibold">Approval blocked — these scenes still need an asset:</p>
@@ -185,6 +281,68 @@ export default function ShotPlanReview({ shotPlanId, dryRun = true }) {
         <p className="text-xs text-emerald-300 mt-3">
           Render {renderResult.duplicate ? 'already queued (duplicate submit returned the original job)' : 'queued'} — batch {renderResult.batch_id}
         </p>
+      )}
+
+      {(renderDone || status?.status === 'failed') && (
+        <div className="mt-4 rounded-lg border border-[#27272A] bg-[#09090B] px-3 py-3">
+          <div className="text-[11px] font-bold text-[#71717A] uppercase tracking-widest">QA &amp; export</div>
+          {status?.status === 'failed' && (
+            <p className="text-xs text-red-400 mt-2">The render failed — check the status above and re-render.</p>
+          )}
+          {renderDone && !qa && (
+            <p className="text-xs text-[#8B97B3] mt-2">{qaNote || 'Loading QA report…'}</p>
+          )}
+          {renderDone && qa && (
+            <div className="mt-2 text-xs text-[#E4E4E7] space-y-1" data-testid="qa-summary">
+              <div>
+                Technical checks: {qa.technical_passed} passed
+                {qa.technical_failed?.length ? `, failed: ${qa.technical_failed.join(', ')}` : ', none failed'}
+                {qa.technical_skipped?.length ? ` (skipped: ${qa.technical_skipped.join(', ')})` : ''}
+              </div>
+              <div>
+                Creative flags: {qa.creative_flags?.length ? (Array.isArray(qa.creative_flags) ? qa.creative_flags.join(', ') : qa.creative_flags) : 'none'}
+              </div>
+              <div className={exportBlocked ? 'text-red-300' : 'text-emerald-300'}>
+                Export {exportBlocked ? 'BLOCKED by QA' : qa.overridden_by ? 'unblocked by override' : 'not blocked'}
+                {qa.override_reason ? ` — override reason: ${qa.override_reason}` : ''}
+              </div>
+              {qa.evaluation_error && <div className="text-amber-300">QA evaluator error: {qa.evaluation_error}</div>}
+            </div>
+          )}
+          {renderDone && (
+            <div className="mt-3 flex items-center gap-2 flex-wrap">
+              <button
+                onClick={exportBundle}
+                disabled={exporting || !generationId || exportBlocked}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 rounded-lg text-white text-sm font-semibold"
+              >
+                {exporting ? 'Exporting…' : 'Export bundle (MP4 + thumbnail + metadata)'}
+              </button>
+              {exportBlocked && (
+                <span className="text-[11px] text-red-300">Blocked by a failed technical QA check — override with a reason below to export anyway.</span>
+              )}
+            </div>
+          )}
+          {renderDone && (exportBlocked || exportBlockedDetail) && (
+            <div className="mt-3">
+              {exportBlockedDetail && <p className="text-xs text-red-300">{exportBlockedDetail}</p>}
+              <input
+                value={overrideReason}
+                onChange={(e) => setOverrideReason(e.target.value)}
+                placeholder="Override reason (required)"
+                className="w-full mt-2 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7] placeholder-[#52525B]"
+              />
+              <button
+                onClick={overrideAndExport}
+                disabled={exporting || !overrideReason.trim()}
+                className="mt-2 px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 rounded-lg text-white text-sm font-semibold"
+              >
+                Override QA &amp; export
+              </button>
+            </div>
+          )}
+          {exportError && <p className="text-xs text-red-400 mt-2">{exportError}</p>}
+        </div>
       )}
 
       <div className="flex items-center gap-2 mt-4 flex-wrap">

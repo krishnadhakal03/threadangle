@@ -51,6 +51,9 @@ export default function VideoEditor({ video, onSave, shotPlanId: shotPlanIdProp 
   const [thumbnailText, setThumbnailText] = useState(video?.seo?.thumbnail_text || video?.seo_title || '');
   const [thumbnailRefreshing, setThumbnailRefreshing] = useState(false);
   const [thumbnailError, setThumbnailError] = useState(false);
+  // #144 — real-frame, Shorts-safe layout is the default; unticking falls back to the legacy overlay.
+  const [shortsSafe, setShortsSafe] = useState(true);
+  const [safeZone, setSafeZone] = useState(null);
 
   const [seo, setSeo] = useState({
     title: video?.seo?.title || video?.seo_title || '',
@@ -93,7 +96,8 @@ export default function VideoEditor({ video, onSave, shotPlanId: shotPlanIdProp 
     setThumbnailRefreshing(true);
     setThumbnailError(false);
     try {
-      const data = await api.regenerateThumbnail({ video_id: video.id, thumbnail_text: thumbnailText });
+      const data = await api.regenerateThumbnail({ video_id: video.id, thumbnail_text: thumbnailText, layout: shortsSafe ? 'shorts_safe' : 'portrait' });
+      setSafeZone(data.safe_zone || null);
       if (data.thumbnail_url) {
         const bust = `${data.thumbnail_url}${data.thumbnail_url.includes('?') ? '&' : '?'}t=${Date.now()}`;
         setPreviousThumbnail(thumbnail || '');
@@ -302,6 +306,23 @@ export default function VideoEditor({ video, onSave, shotPlanId: shotPlanIdProp 
                   />
                   <p className="text-[11px] text-[#484F58] mt-1.5">Short punchy headline rendered as overlay text on the thumbnail.</p>
                 </div>
+
+                <label className="flex items-center gap-2 text-xs text-[#C9D1D9]">
+                  <input
+                    type="checkbox"
+                    checked={shortsSafe}
+                    onChange={(e) => { setShortsSafe(e.target.checked); setSafeZone(null); }}
+                  />
+                  Shorts-safe layout (real video frame, text kept in the center crop)
+                </label>
+
+                {safeZone && (
+                  <p className={`text-xs ${safeZone.passed ? 'text-[#3FB950]' : 'text-[#F85149]'}`}>
+                    {safeZone.passed
+                      ? 'Shorts safe-zone check passed: text survives the 9:16 crop and 5% overscan.'
+                      : `Shorts safe-zone check FAILED: ${(safeZone.violations || []).join('; ')}`}
+                  </p>
+                )}
 
                 <button
                   onClick={updateThumbnail}
