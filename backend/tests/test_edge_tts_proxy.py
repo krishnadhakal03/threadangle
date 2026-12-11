@@ -1,6 +1,7 @@
-"""#163 — Edge TTS routes through the egress proxy; safe loud errors.
+"""#163 + Dec 11 2026 — Edge TTS over websockets transport.
 
-Communicate is mocked: no live call to speech.platform.bing.com.
+The websockets library is faked: no live call to
+speech.platform.bing.com. edge-tts protocol helpers run for real.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ if str(BACKEND_DIR) not in sys.path:
 from utils import edge_tts as et  # noqa: E402
 
 SECRET_PROXY = "http://user:s3cretpw@proxy.example:3128"
+VOICE = "en-US-RogerNeural"
 
 ENV_VARS = [
     "EDGE_TTS_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
@@ -32,32 +34,49 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def _install_fake(monkeypatch, *, fail=None, size=4096, seen=None):
+def _audio_frame(payload: bytes) -> bytes:
+    headers = b"X-RequestId:abc\r\nPath:audio\r\nContent-Type:audio/mpeg"
+    return (2 + len(headers)).to_bytes(2, "big") + headers + b"\r\n" + payload
+
+
+TURN_END = "X-RequestId:abc\r\nPath:turn.end\r\n\r\n{}"
+
+
+def _install_fake(monkeypatch, *, fail=None, payload=b"0" * 4096, seen=None):
     seen = seen if seen is not None else {}
+    seen.setdefault("sent", [])
+    seen.setdefault("connects", 0)
 
-    class FakeCommunicate:
-        def __init__(self, text, voice, **kwargs):
-            seen["kwargs"] = kwargs
-            import certifi
-
-            seen["certifi_during_init"] = certifi.where()
-
-        async def save(self, path):
-            import certifi
-
-            seen["certifi_during_save"] = certifi.where()
+    class FakeWebSocket:
+        async def __aenter__(self):
+            seen["connects"] += 1
             if fail:
                 raise fail
-            Path(path).write_bytes(b"0" * size)
+            self._messages = [_audio_frame(payload), TURN_END]
+            return self
 
-    mod = ModuleType("edge_tts")
-    mod.Communicate = FakeCommunicate
-    monkeypatch.setitem(sys.modules, "edge_tts", mod)
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, message):
+            seen["sent"].append(message)
+
+        async def recv(self):
+            return self._messages.pop(0)
+
+    def fake_connect(url, **kwargs):
+        seen["url"] = url
+        seen["kwargs"] = kwargs
+        return FakeWebSocket()
+
+    mod = ModuleType("websockets")
+    mod.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "websockets", mod)
     return seen
 
 
-def _run(tmp_path):
-    return asyncio.run(et._generate("hello", str(tmp_path / "o.mp3"), "v"))
+def _run(tmp_path, text="hello world"):
+    return asyncio.run(et._generate(text, str(tmp_path / "o.mp3"), VOICE))
 
 
 def test_proxy_resolved_from_env_and_passed(monkeypatch, tmp_path):
@@ -85,51 +104,60 @@ def test_no_proxy_env_passes_none(monkeypatch, tmp_path):
 def test_timeouts_default_and_env_override(monkeypatch, tmp_path):
     seen = _install_fake(monkeypatch)
     _run(tmp_path)
-    assert seen["kwargs"]["connect_timeout"] == 10
-    assert seen["kwargs"]["receive_timeout"] == 30
+    assert seen["kwargs"]["open_timeout"] == 10
     monkeypatch.setenv("EDGE_TTS_CONNECT_TIMEOUT_S", "3")
-    monkeypatch.setenv("EDGE_TTS_RECEIVE_TIMEOUT_S", "7")
     _run(tmp_path)
-    assert seen["kwargs"]["connect_timeout"] == 3
-    assert seen["kwargs"]["receive_timeout"] == 7
+    assert seen["kwargs"]["open_timeout"] == 3
 
 
-def test_ca_patch_applied_and_restored_on_success(monkeypatch, tmp_path):
-    import certifi
+def test_no_duplicate_websocket_version_header(monkeypatch, tmp_path):
+    # Microsoft 400s when Sec-WebSocket-Version appears twice; the
+    # websockets library adds its own, so ours must not carry it.
+    seen = _install_fake(monkeypatch)
+    _run(tmp_path)
+    names = [name.lower() for name in seen["kwargs"]["additional_headers"]]
+    assert "sec-websocket-version" not in names
+    assert "origin" in names
+
+
+def test_config_and_ssml_sent_audio_written(monkeypatch, tmp_path):
+    seen = _install_fake(monkeypatch, payload=b"a" * 2048)
+    out = _run(tmp_path, text="stand on one leg")
+    assert Path(out).read_bytes() == b"a" * 2048
+    assert "Path:speech.config" in seen["sent"][0]
+    assert "Path:ssml" in seen["sent"][1]
+    assert "stand on one leg" in seen["sent"][1]
+    assert "RogerNeural" in seen["sent"][1]
+    assert "Sec-MS-GEC=" in seen["url"]
+
+
+def test_rate_reaches_ssml(monkeypatch, tmp_path):
+    seen = _install_fake(monkeypatch)
+    asyncio.run(
+        et._generate("hello", str(tmp_path / "o.mp3"), VOICE, rate="+8%")
+    )
+    assert "rate='+8%'" in seen["sent"][1]
+
+
+def test_ca_bundle_builds_ssl_context(monkeypatch, tmp_path):
+    import ssl
 
     bundle = tmp_path / "ca.pem"
-    bundle.write_text("x")
+    # A real CA bundle so create_default_context accepts it.
+    import certifi
+
+    bundle.write_text(Path(certifi.where()).read_text())
     monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
-    original = certifi.where
     seen = _install_fake(monkeypatch)
     _run(tmp_path)
-    assert seen["certifi_during_init"] == str(bundle)
-    assert seen["certifi_during_save"] == str(bundle)
-    assert certifi.where is original
+    assert isinstance(seen["kwargs"]["ssl"], ssl.SSLContext)
 
 
-def test_ca_patch_restored_on_failure(monkeypatch, tmp_path):
-    import certifi
-
-    bundle = tmp_path / "ca.pem"
-    bundle.write_text("x")
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
-    original = certifi.where
-    _install_fake(monkeypatch, fail=OSError("boom"))
-    with pytest.raises(RuntimeError):
-        _run(tmp_path)
-    assert certifi.where is original
-
-
-def test_no_ca_patch_without_existing_bundle(monkeypatch, tmp_path):
-    import certifi
-
+def test_no_ssl_context_without_existing_bundle(monkeypatch, tmp_path):
     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
-    original = certifi.where
     seen = _install_fake(monkeypatch)
     _run(tmp_path)
-    assert seen["certifi_during_save"] == original()
-    assert certifi.where is original
+    assert seen["kwargs"]["ssl"] is None
 
 
 def test_error_names_mode_and_route_without_credentials(monkeypatch, tmp_path):
@@ -153,7 +181,14 @@ def test_error_without_proxy_says_no_proxy(monkeypatch, tmp_path):
         _run(tmp_path)
 
 
-def test_empty_file_still_raises(monkeypatch, tmp_path):
-    _install_fake(monkeypatch, size=10)
+def test_empty_audio_still_raises(monkeypatch, tmp_path):
+    _install_fake(monkeypatch, payload=b"0" * 10)
     with pytest.raises(RuntimeError, match="empty file"):
         _run(tmp_path)
+
+
+def test_bad_voice_fails_loudly_before_network(monkeypatch, tmp_path):
+    seen = _install_fake(monkeypatch)
+    with pytest.raises(ValueError):
+        asyncio.run(et._generate("hello", str(tmp_path / "o.mp3"), "not a voice"))
+    assert seen["connects"] == 0
