@@ -218,8 +218,11 @@ export const api = {
     approveShotPlanUpload: (shotPlanId, sceneId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/scenes/${encodeURIComponent(sceneId)}/approve-upload`, {
         method: 'POST',
     }),
-    approveShotPlan: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/approve`, {
+    // Issue #143: acknowledgeNoHook=true records that the user chose to
+    // render without a requested AI hook clip (otherwise the server 409s).
+    approveShotPlan: (shotPlanId, { acknowledgeNoHook = false } = {}) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/approve`, {
         method: 'POST',
+        ...(acknowledgeNoHook ? { body: JSON.stringify({ acknowledge_no_hook: true }) } : {}),
     }),
     renderShotPlan: (shotPlanId, idempotencyKey) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/render`, {
         method: 'POST',
@@ -228,6 +231,37 @@ export const api = {
         // render (closes the Phase 1 gap for the new flow).
         ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     }),
+    // Issue #145 — QA report (404 = no report yet), QA override (reason
+    // required), and the QA-gated export bundle download.
+    getShotPlanQaReport: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/qa-report`),
+    overrideShotPlanQa: (shotPlanId, reason) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/qa-override`, {
+        method: 'POST',
+        body: JSON.stringify({ override_reason: reason }),
+    }),
+    downloadExportBundle: async (generationId) => {
+        const response = await fetch(`${API_URL}/generate/video/${encodeURIComponent(generationId)}/export-bundle`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (response.status === 401) window.dispatchEvent(new CustomEvent('auth-unauthorized'));
+        if (!response.ok) {
+            const data = await parseResponseBody(response);
+            const detail = typeof data === 'object' && data !== null ? data.detail : data;
+            const err = new Error((typeof detail === 'string' ? detail : detail?.message) || response.statusText || 'Export failed');
+            err.status = response.status;
+            err.detail = detail;
+            throw err;
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `threadangle-${generationId}-bundle.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        return true;
+    },
     getShotPlanStatus: (shotPlanId) => request(`/creative/shot-plan/${encodeURIComponent(shotPlanId)}/status`),
     getVideoHistory: () => request('/generate/video/history'),
     getVideoHistoryItem: (generationId) => request(`/generate/video/history/${encodeURIComponent(generationId)}`),
