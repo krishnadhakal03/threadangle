@@ -47,6 +47,8 @@ from models import BatchJob, Generation, ShotPlan, ShotScene, User  # noqa: E402
 from utils import render_guard, render_stages, shot_plan_render  # noqa: E402
 from utils.render_stages import (  # noqa: E402
     db_path_from_session_url,
+    format_stage_breakdown,
+    stage_breakdown,
     read_stage_times,
     record_stage_timing,
     timed_stage,
@@ -415,8 +417,12 @@ def test_mocked_render_writes_every_named_stage(staged_db, tmp_path):
     # delivered it — the fixture provider maps to the bare "tts").
     assert set(by_stage) == {
         "plan_load", "worker_checks", "slot_acquire", "hero", "tts",
-        "asset_prep", "assemble", "validation", "finalize",
-    }, [r["stage"] for r in rows]
+        "asset_prep", "assemble", "validation", "qa", "finalize",
+    } | {st for st in {r["stage"] for r in rows} if st.startswith("assemble.")}, [
+        r["stage"] for r in rows
+    ]
+    assert "assemble.captions" in by_stage
+    assert "assemble.stitch_encode" in by_stage
     # Exactly one row per stage — except "assemble", which writes one
     # row per attempt when the ffmpeg fast path fails and the worker
     # falls back to moviepy (on this VM the ASS burn exits 234, so
@@ -435,6 +441,30 @@ def test_mocked_render_writes_every_named_stage(staged_db, tmp_path):
     assert prep["by_source"] == {"motion-plate": 1, "stock": 1}
     # The assembly row(s) are real ffmpeg/moviepy time, not a stub.
     assert sum(r["duration_ms"] for r in by_stage["assemble"]) > 0.0
+    # #147: the breakdown is patched into the stored QA report.
+    async def _qa():
+        async with session_factory() as session:
+            gen = (
+                await session.execute(
+                    select(Generation).where(Generation.id == generation_id)
+                )
+            ).scalar_one()
+            return json.loads(gen.qa_report_json)
+
+    qa_json = asyncio.run(_qa())
+    timings = qa_json["stage_timings"]
+    assert timings["total_s"] > 0
+    names = {st["stage"] for st in timings["stages"]}
+    assert "assemble" in names and "finalize" in names
+    # qa + validation run inside finalize: nested, not top-level,
+    # so the total does not double-count them.
+    fin = next(st for st in timings["stages"] if st["stage"] == "finalize")
+    assert {c["stage"] for c in fin["children"]} == {"qa", "validation"}
+    assert not any("." in n for n in names)
+    asm = next(st for st in timings["stages"] if st["stage"] == "assemble")
+    assert {c["stage"] for c in asm["children"]} >= {
+        "assemble.captions", "assemble.stitch_encode",
+    }
     # Rows attach to the batch job, not the plan or generation.
     assert _stage_rows(db_path, plan_id) == []
     assert _stage_rows(db_path, str(generation_id)) == []
@@ -541,3 +571,208 @@ def test_harness_falls_back_and_logs_when_no_stage_rows(
     out = capsys.readouterr().out
     assert "no render_stage_timings rows" in out
     assert "falling back to phase-attributed" in out
+
+
+# ── #147: assemble children, breakdown, failure rows ────────────────────
+
+
+@pytest.fixture
+def migrated_db(tmp_path):
+    db_path = tmp_path / "t147.db"
+    run_migrations(db_path, MIGRATIONS_DIR)
+    return db_path
+
+
+def _insert(db_path, job_id, stage, ms, detail=None):
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO render_stage_timings "
+        "(job_id, stage, started_at, duration_ms, detail) VALUES (?,?,?,?,?)",
+        (job_id, stage, 1.0, ms, detail),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _run_fake_ffmpeg_assemble(tmp_path, **kwargs):
+    from utils import video_pipeline as vp
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"x")
+    scene = vp.ScenePlan(
+        idx=0, start=0.0, end=3.0, part="hook", source_text="Hi",
+        subtitle="Hi", visual_description="", keywords=[], energy="high",
+        clip_path=str(clip),
+    )
+
+    def _ass(_scenes, _path, audio_path=None, caption_style=None, timing_info=None):
+        timing_info["timing_source"] = "whisper"
+
+    with patch.object(vp, "ASSETS_DIR", tmp_path), \
+         patch.object(vp, "TEMP_DIR", tmp_path), \
+         patch.object(vp, "_ffprobe_duration", return_value=5.0), \
+         patch.object(vp, "_write_ass", side_effect=_ass), \
+         patch("subprocess.run", return_value=None):
+        return vp.assemble_video_ffmpeg([scene], "run147", **kwargs)
+
+
+def test_assemble_ffmpeg_writes_child_rows_with_job_id(migrated_db, tmp_path):
+    result = _run_fake_ffmpeg_assemble(
+        tmp_path, job_id="job-1", stage_db_path=migrated_db
+    )
+    assert result["assembler"] == "ffmpeg"
+    rows = {r["stage"]: r for r in _stage_rows(migrated_db, "job-1")}
+    assert set(rows) == {
+        "assemble", "assemble.captions", "assemble.stitch_encode",
+        "assemble.thumbnail",
+    }
+    assert rows["assemble.captions"]["detail"] == "timing_source=whisper"
+    detail = rows["assemble.stitch_encode"]["detail"]
+    assert "scenes=1" in detail and "audio_mux=inside" in detail
+    assert "codec=" in detail
+
+
+def test_assemble_ffmpeg_no_child_rows_without_job_id(migrated_db, tmp_path):
+    _run_fake_ffmpeg_assemble(tmp_path, stage_db_path=migrated_db)
+    conn = sqlite3.connect(str(migrated_db))
+    assert conn.execute("SELECT COUNT(*) FROM render_stage_timings").fetchone()[0] == 0
+    conn.close()
+
+
+def test_timed_assemble_failure_detail(migrated_db):
+    from utils import video_pipeline as vp
+
+    @vp._timed_assemble
+    def boom(*, job_id=None, stage_db_path=None):
+        raise ValueError("kaput")
+
+    with pytest.raises(ValueError):
+        boom(job_id="job-f", stage_db_path=migrated_db)
+    (row,) = _stage_rows(migrated_db, "job-f")
+    assert row["stage"] == "assemble"
+    assert row["detail"] == "FAILED: ValueError: kaput"
+
+
+def test_read_stage_times_excludes_assemble_children(migrated_db):
+    _insert(migrated_db, "j", "assemble", 100000)
+    _insert(migrated_db, "j", "assemble.stitch_encode", 90000)
+    _insert(migrated_db, "j", "asset_prep", 10000)
+    conn = sqlite3.connect(str(migrated_db))
+    assert read_stage_times(conn, ["j"]) == {"assemble": 100.0, "asset_prep": 10.0}
+    conn.close()
+
+
+def test_stage_breakdown_shape_and_shares(migrated_db):
+    _insert(migrated_db, "j", "assemble", 100000)
+    _insert(migrated_db, "j", "assemble.stitch_encode", 90000)
+    _insert(migrated_db, "j", "assemble.captions", 5000)
+    _insert(migrated_db, "j", "asset_prep", 10000)
+    _insert(migrated_db, "other", "hero", 999000)
+    conn = sqlite3.connect(str(migrated_db))
+    bd = stage_breakdown(conn, ["j", None])
+    conn.close()
+    assert bd["total_s"] == 110.0
+    assert [s["stage"] for s in bd["stages"]] == ["assemble", "asset_prep"]
+    asm = bd["stages"][0]
+    assert asm["share_pct"] == 90.9
+    assert asm["children"][0] == {
+        "stage": "assemble.stitch_encode", "seconds": 90.0,
+        "share_pct": 81.8, "share_of_parent_pct": 90.0,
+    }
+    assert "children" not in bd["stages"][1]
+    json.dumps(bd)
+    line = format_stage_breakdown(bd)
+    assert "assemble=100.0s (91%)" in line and line.endswith("total=110.0s")
+
+
+def test_stage_breakdown_nests_validation_and_qa_under_finalize(migrated_db):
+    # validation + qa are timed INSIDE finalize in _render; counting
+    # them at top level would double-count and exceed wall clock.
+    _insert(migrated_db, "j", "assemble", 100000)
+    _insert(migrated_db, "j", "finalize", 20000)
+    _insert(migrated_db, "j", "validation", 2000)
+    _insert(migrated_db, "j", "qa", 15000)
+    conn = sqlite3.connect(str(migrated_db))
+    bd = stage_breakdown(conn, ["j"])
+    conn.close()
+    assert bd["total_s"] == 120.0
+    assert [s["stage"] for s in bd["stages"]] == ["assemble", "finalize"]
+    fin = bd["stages"][1]
+    assert [c["stage"] for c in fin["children"]] == ["qa", "validation"]
+    assert fin["children"][0]["share_of_parent_pct"] == 75.0
+
+
+def test_stage_breakdown_none_cases(migrated_db, tmp_path):
+    conn = sqlite3.connect(str(migrated_db))
+    assert stage_breakdown(conn, ["nope"]) is None
+    assert stage_breakdown(conn, []) is None
+    conn.close()
+    bare = sqlite3.connect(str(tmp_path / "bare.db"))
+    assert stage_breakdown(bare, ["j"]) is None
+    bare.close()
+    assert format_stage_breakdown(None) == "no stage timings"
+
+
+def test_export_stage_timings_reads_batch_and_generation_ids(migrated_db):
+    from routes.generate import _export_stage_timings
+
+    _insert(migrated_db, "batch-9", "assemble", 4000)
+    _insert(migrated_db, "42", "qa", 1000)
+    db = SimpleNamespace(
+        sync_session=SimpleNamespace(
+            bind=SimpleNamespace(url=f"sqlite+aiosqlite:///{migrated_db}")
+        )
+    )
+    gen = SimpleNamespace(batch_id="batch-9", id=42)
+    bd = _export_stage_timings(db, gen)
+    assert bd["total_s"] == 5.0
+    assert _export_stage_timings(db, SimpleNamespace(batch_id=None, id=7)) is None
+
+
+def test_failed_stage_records_failed_row(staged_db, tmp_path):
+    db_path, session_factory, owner_id = staged_db
+    clip = _make_clip(tmp_path / "clip.mp4")
+    plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+    batch_id, _gen = _seed_job(session_factory, owner_id, plan_id, clip)
+
+    def _tts(_req):
+        raise RuntimeError("voice down")
+
+    with patch.object(shot_plan_render, "generate_voice", _tts):
+        result = asyncio.run(
+            shot_plan_render.run_shot_plan_render(
+                plan_id, owner_id, session_factory=session_factory
+            )
+        )
+    assert result["status"] == "failed"
+    rows = _stage_rows(db_path, batch_id)
+    tts_rows = [r for r in rows if r["stage"] == "tts"]
+    assert len(tts_rows) == 1
+    assert tts_rows[0]["detail"].startswith("FAILED: RuntimeError")
+    assert "voice down" in tts_rows[0]["detail"]
+    assert [r["stage"] for r in rows].count("hero") == 1
+
+
+def test_worker_checks_failure_records_failed_row(staged_db, tmp_path):
+    """Early-return failures (T7 missing asset) still record their stage.
+
+    Regression: the Dec 11 e2e forced-failure render (deleted uploaded
+    clip) wrote only a plan_load row — worker_checks returned early
+    without recording.
+    """
+    db_path, session_factory, owner_id = staged_db
+    clip = _make_clip(tmp_path / "clip.mp4")
+    plan_id = f"plan_{uuid.uuid4().hex[:12]}"
+    batch_id, _gen = _seed_job(session_factory, owner_id, plan_id, clip)
+    clip.unlink()  # T7: asset_ref no longer resolves
+    result = asyncio.run(
+        shot_plan_render.run_shot_plan_render(
+            plan_id, owner_id, session_factory=session_factory
+        )
+    )
+    assert result["status"] == "failed"
+    rows = _stage_rows(db_path, batch_id)
+    wc = [r for r in rows if r["stage"] == "worker_checks"]
+    assert len(wc) == 1
+    assert wc[0]["detail"].startswith("FAILED:")
+    assert "T7" in wc[0]["detail"]

@@ -451,6 +451,26 @@ def test_get_tts_calibration_reports_unmeasured(scratch_db, monkeypatch):
         )
 
 
+def test_get_tts_calibration_reports_every_provider(scratch_db, monkeypatch):
+    override_get_db, session_factory, owner_id, _ = scratch_db
+    app = _make_app(override_get_db, owner_id)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        body = client.get("/api/creative/tts-calibration").json()
+    prov = body["providers"]
+    assert set(prov) == {"edge", "gtts", "pyttsx3", "kokoro", "elevenlabs"}
+    assert prov["gtts"]["measured"] is True
+    assert prov["pyttsx3"]["measured"] is True
+    assert "MEASURED" in prov["pyttsx3"]["provenance"]
+    # Gated providers are never presented as measured.
+    assert prov["edge"]["measured"] is False
+    assert prov["kokoro"]["measured"] is False
+    assert prov["elevenlabs"]["measured"] is False
+    assert "wpm_median" not in prov["elevenlabs"]
+    # Backward-compatible top-level fields are still the Edge set.
+    assert body["measured"] is prov["edge"]["measured"] is False
+
+
 def test_post_tts_calibration_returns_old_vs_new(scratch_db, monkeypatch):
     override_get_db, session_factory, owner_id, _ = scratch_db
     app = _make_app(override_get_db, owner_id)

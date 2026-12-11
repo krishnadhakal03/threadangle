@@ -530,7 +530,7 @@ def test_phase4_e2e_chair_stand_ffmpeg_only_with_qa_report(
                 "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8",
             ]
             assert sorted(c["id"] for c in report["creative"]) == [
-                "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8",
+                "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9",
             ]
             failed = [c for c in report["technical"] if c["status"] == "fail"]
             assert failed == [], failed

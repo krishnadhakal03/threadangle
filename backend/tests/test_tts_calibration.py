@@ -277,3 +277,149 @@ def test_write_constants_refuses_without_markers(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="markers not found"):
         calib.write_constants(result)
+
+
+# ── gTTS block (#163) ───────────────────────────────────────────────────────
+
+def test_gtts_constants_are_measured_with_provenance():
+    from utils.tts_calibration import get_gtts_calibration
+
+    cal = get_gtts_calibration()
+    assert cal["measured"] is True
+    assert cal["provenance"].startswith("MEASURED ")
+    assert "gtts" in cal["provenance"]
+    assert cal["gtts_version"]
+    assert cal["measured_at"]
+    assert cal["corpus_sha"] == CORPUS_SHA
+    # Slower than the unmeasured Edge placeholder (~157.89 WPM).
+    assert cal["wpm_median"] < WPM_MEDIAN
+
+
+def test_estimate_seconds_gtts_provider_uses_gtts_constants():
+    from utils.tts_calibration import GTTS_WPM_MEDIAN
+
+    text = "one two three four five six seven eight nine ten"
+    est = estimate_seconds(text, provider="gtts")
+    assert est.words_seconds == pytest.approx(10 / (GTTS_WPM_MEDIAN / 60), abs=0.01)
+
+
+def test_write_gtts_constants_rewrites_only_gtts_block(tmp_path, monkeypatch):
+    import scripts.calibrate_tts as calib
+
+    real_text = (BACKEND_DIR / "utils" / "tts_calibration.py").read_text(
+        encoding="utf-8"
+    )
+    copy_path = tmp_path / "tts_calibration.py"
+    copy_path.write_text(real_text, encoding="utf-8")
+    monkeypatch.setattr(calib, "CONSTANTS_PATH", copy_path)
+    result = compute_calibration(
+        _fixture_measurements(),
+        voice="gtts-en",
+        measured_at="2026-12-11",
+        edge_tts_version="2.5.4",
+    )
+    calib.write_gtts_constants(result)
+    rewritten = copy_path.read_text(encoding="utf-8")
+    assert "GTTS_WPM_MEDIAN: float = 146.67" in rewritten
+    assert 'GTTS_VERSION: str | None = "2.5.4"' in rewritten
+    assert "GTTS_MEASURED: bool = True" in rewritten
+    before = real_text.split("# BEGIN GTTS GENERATED CONSTANTS")[0]
+    after = real_text.split("# END GTTS GENERATED CONSTANTS")[1]
+    assert rewritten.startswith(before)
+    assert rewritten.endswith("# END GTTS GENERATED CONSTANTS" + after)
+
+
+# ── #148: pyttsx3 set + provider mapping ───────────────────────────────────
+
+def test_pyttsx3_constants_are_measured_with_provenance():
+    from utils.tts_calibration import get_pyttsx3_calibration
+
+    cal = get_pyttsx3_calibration()
+    assert cal["measured"] is True
+    assert cal["provenance"].startswith("MEASURED")
+    assert "pyttsx3" in cal["provenance"]
+    assert cal["pyttsx3_version"]
+    assert cal["measured_at"]
+    assert CORPUS_SHA[:12] in cal["provenance"]
+    assert cal["wpm_median"] != WPM_MEDIAN  # not the Edge placeholder
+
+
+def test_estimate_seconds_pyttsx3_uses_pyttsx3_constants():
+    from utils.tts_calibration import get_pyttsx3_calibration
+
+    text = "one two three four five six seven eight nine ten"
+    est = estimate_seconds(text, provider="pyttsx3")
+    wpm = get_pyttsx3_calibration()["wpm_median"]
+    assert est.seconds == pytest.approx(10 / (wpm / 60.0), abs=1e-3)
+    assert est.calibration_set == "pyttsx3"
+    assert est.measured is True and est.fallback is False
+
+
+@pytest.mark.parametrize(
+    "recorded,expected_set,measured",
+    [
+        ("edge", "edge", False),
+        ("edge_tts", "edge", False),  # what voice_gen records
+        ("EDGE_TTS", "edge", False),
+        ("gtts", "gtts", True),
+        ("pyttsx3", "pyttsx3", True),
+        ("kokoro", "kokoro", False),
+    ],
+)
+def test_recorded_provider_names_map_to_constant_sets(
+    recorded, expected_set, measured
+):
+    est = estimate_seconds("a b c d e f", provider=recorded)
+    assert est.calibration_set == expected_set
+    assert est.measured is measured
+    assert est.fallback is False
+
+
+@pytest.mark.parametrize("provider", ["elevenlabs", "free", "silent", "nope"])
+def test_providers_without_constants_fall_back_flagged(provider):
+    est = estimate_seconds("a b c d e f", provider=provider)
+    assert est.fallback is True
+    assert est.measured is False
+    assert est.calibration_set == "edge"
+    assert est.seconds == estimate_seconds("a b c d e f").seconds
+
+
+def test_explicit_wpm_override_is_not_reported_measured():
+    est = estimate_seconds("a b c", provider="gtts", wpm=150.0)
+    assert est.measured is False
+
+
+def test_get_all_calibrations_covers_every_provider():
+    from utils.tts_calibration import get_all_calibrations
+
+    allc = get_all_calibrations()
+    assert set(allc) == {"edge", "gtts", "pyttsx3", "kokoro", "elevenlabs"}
+    assert allc["elevenlabs"]["measured"] is False
+
+
+def test_write_pyttsx3_constants_rewrites_only_pyttsx3_block(tmp_path, monkeypatch):
+    sys.path.insert(0, str(BACKEND_DIR))
+    import scripts.calibrate_tts as calib
+
+    target = tmp_path / "tts_calibration.py"
+    original = calib.CONSTANTS_PATH.read_text(encoding="utf-8")
+    target.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(calib, "CONSTANTS_PATH", target)
+    result = compute_calibration(
+        [{"text": s, "duration_s": d} for s, d in zip(CORPUS, FIXTURE_DURATIONS)],
+        voice="default",
+        measured_at="2030-01-01",
+        edge_tts_version="9.9",
+    )
+    calib.write_pyttsx3_constants(result)
+    new = target.read_text(encoding="utf-8")
+    assert 'PYTTSX3_VERSION: str | None = "9.9"' in new
+    assert "PYTTSX3_MEASURED: bool = True" in new
+
+    def _outside(text):
+        a = text.index("# BEGIN PYTTSX3")
+        b = text.index("# END PYTTSX3")
+        return text[:a], text[b:]
+
+    assert _outside(new)[0] == _outside(original)[0]
+    assert _outside(new)[1] == _outside(original)[1]

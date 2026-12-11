@@ -486,6 +486,54 @@ def test_0001_builds_fresh_db_matching_models(tmp_path):
     assert len(_db_indexes(db_path)) == 37
 
 
+def test_fresh_migrated_db_creates_render_stage_timings(tmp_path):
+    """#164: a freshly migrated DB has render_stage_timings + its index.
+
+    render_stage_timings is migration-only (0008, no ORM model by
+    design), so a scratch DB built with Base.metadata.create_all alone
+    will NOT have it — migrations (run at product boot before create_all)
+    are the schema path.
+    """
+    from migrations.runner import DEFAULT_MIGRATIONS_DIR as MIGRATIONS_DIR
+
+    db_path = tmp_path / "fresh164.db"
+    report = run_migrations(db_path)
+
+    assert "0008_phase4_reliability.sql" in report["applied"]
+    latest = max(int(p.name[:4]) for p in MIGRATIONS_DIR.glob("[0-9]*.sql"))
+    assert report["current_version"] == latest
+    assert latest >= 8
+    assert _user_version(db_path) == latest
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        # PRAGMA table_info is in declaration order.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(render_stage_timings)")]
+        assert cols == [
+            "id",
+            "job_id",
+            "stage",
+            "started_at",
+            "duration_ms",
+            "detail",
+            "created_at",
+        ]
+        idx = conn.execute(
+            "SELECT tbl_name FROM sqlite_master "
+            "WHERE type='index' AND name='ix_render_stage_timings_job_stage'"
+        ).fetchone()
+        assert idx == ("render_stage_timings",)
+        idx_cols = [
+            r[2]
+            for r in conn.execute(
+                "PRAGMA index_info(ix_render_stage_timings_job_stage)"
+            )
+        ]
+        assert idx_cols == ["job_id", "stage"]
+    finally:
+        conn.close()
+
+
 def test_old_schema_gains_exactly_missing_columns(tmp_path):
     db_path = tmp_path / "old.db"
     seed = _seeded_db(db_path)
