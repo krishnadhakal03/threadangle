@@ -538,6 +538,10 @@ class SportsMotionPreviewRequest(BaseModel):
 class RegenerateThumbnailRequest(BaseModel):
     video_id: int
     thumbnail_text: str
+    # "portrait" = legacy 1080x1920 overlay (default, unchanged).
+    # "shorts_safe" = real-frame 1280x720 with text kept inside the Shorts
+    # center-crop band; the result carries a safe-zone report (#144).
+    layout: str = Field(default="portrait", pattern="^(portrait|shorts_safe)$")
 
 
 class SaveVideoEditorRequest(BaseModel):
@@ -1047,7 +1051,7 @@ async def generate_free_video(
         try:
             tts_result = generate_voice(tts_req)
             audio_path = tts_result.audio_file
-            print(f"[TTS] Audio file generated: {audio_path}")
+            print(f"[TTS] Audio file generated: {audio_path} (provider: {getattr(tts_result, 'provider', 'unknown')})")
             if getattr(tts_result, "provider", "") == "silent":
                 print(f"[TTS] Silent fallback selected: {getattr(tts_result, 'warning', '')}")
         except Exception as e:
@@ -2663,7 +2667,11 @@ async def generate_video_from_approved_preview(
                                 audio_warning = getattr(tts_result, "warning", None) or "Audio was not generated; explicit silent fallback was used."
                                 await _upd(35, "Silent fallback selected - no audio track generated.", "tts")
                             else:
-                                await _upd(35, "Voice track generated.", "tts")
+                                # #163: name the provider that ACTUALLY
+                                # delivered the audio so a gTTS fallback
+                                # render is never mistaken for Edge.
+                                _tts_used = getattr(tts_result, "provider", None) or "unknown"
+                                await _upd(35, f"Voice track generated (provider: {_tts_used}).", "tts")
                         except Exception as tts_exc:
                             logger.warning(f"[VideoGen] Stock-mode TTS failed, continuing silent: {tts_exc}")
                             audio_warning = f"Audio was not generated; TTS failed: {str(tts_exc)[:160]}"
@@ -3349,12 +3357,22 @@ async def regenerate_thumbnail(
         raise HTTPException(status_code=404, detail="Video file not found on disk")
 
     target_thumb = str(video_path).replace(".mp4", ".jpg")
-    thumbnail_path = render_thumbnail(str(video_path), request.thumbnail_text, target_thumb)
+    safe_zone = None
+    if request.layout == "shorts_safe":
+        from utils.thumbnail import compose_safezone_thumbnail, extract_video_frame
+        from utils.thumbnail_safezone import check_thumbnail_safezone
+
+        frame_path = extract_video_frame(str(video_path), str(video_path).replace(".mp4", "_frame.jpg"))
+        thumbnail_path = compose_safezone_thumbnail(frame_path, request.thumbnail_text, target_thumb)
+        safe_zone = check_thumbnail_safezone(thumbnail_path)
+    else:
+        thumbnail_path = render_thumbnail(str(video_path), request.thumbnail_text, target_thumb)
     generation.video_thumbnail = _relative_generated_asset_path(thumbnail_path)
     generation.thumbnail_text = request.thumbnail_text
     await db.commit()
 
     return {
+        "safe_zone": safe_zone,
         "video_id": generation.id,
         "thumbnail_url": f"/api/generate/video/thumbnail/{quote(str(_relative_generated_asset_path(thumbnail_path) or ''), safe='/')}",
         "thumbnail_path": _relative_generated_asset_path(thumbnail_path),
@@ -4342,6 +4360,41 @@ def _resolve_generated_file(value: str | None) -> Path | None:
     return file_path
 
 
+def _export_stage_timings(db, generation) -> dict | None:
+    """Stage breakdown for an export bundle's metadata; None if unavailable.
+
+    Rows are keyed by batch_id when the render had one, else the
+    generation id, so both are read. Never raises.
+    """
+    try:
+        import sqlite3
+
+        from utils.render_stages import (
+            db_path_from_session_url,
+            resolve_db_path,
+            stage_breakdown,
+        )
+
+        db_path = None
+        try:
+            db_path = db_path_from_session_url(str(db.sync_session.bind.url))
+        except Exception:
+            pass
+        db_path = db_path or resolve_db_path()
+        if db_path is None:
+            return None
+        conn = sqlite3.connect(str(db_path), timeout=10.0)
+        try:
+            return stage_breakdown(
+                conn, [generation.batch_id, generation.id]
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 — metadata must not fail export
+        print(f"[EXPORT] stage timings unavailable: {exc}")
+        return None
+
+
 @router.get("/video/{generation_id}/export-bundle")
 async def download_export_bundle(
     generation_id: int,
@@ -4420,6 +4473,72 @@ async def download_export_bundle(
             else None
         ),
     }
+    # Issue #145: form options recorded with the shot-plan render.
+    try:
+        _plan_json = json.loads(generation.video_plan_json or "null")
+    except (TypeError, ValueError):
+        _plan_json = None
+    _form_opts = (
+        _plan_json.get("form_options") if isinstance(_plan_json, dict) else None
+    )
+    _form_opts = _form_opts if isinstance(_form_opts, dict) else {}
+    thumb_text = _form_opts.get("thumbnail_text") or generation.thumbnail_text
+    if thumb_text:
+        metadata["thumbnail_text"] = thumb_text
+    if _form_opts.get("style_preset"):
+        metadata["style_preset"] = _form_opts["style_preset"]
+    # Issue #152: requested vs actual voice, only what was recorded.
+    _vd = (
+        _plan_json.get("voice_delivery") if isinstance(_plan_json, dict) else None
+    )
+    _vd = _vd if isinstance(_vd, dict) else {}
+    _voice_meta = {
+        "preset": _form_opts.get("voice_preset") or _vd.get("preset"),
+        **{
+            k: _vd.get(k)
+            for k in (
+                "requested_provider", "requested_voice", "actual_provider",
+                "actual_voice", "wpm", "target_wpm", "in_band",
+            )
+        },
+    }
+    _voice_meta = {k: v for k, v in _voice_meta.items() if v is not None}
+    if _voice_meta:
+        metadata["voice"] = _voice_meta
+    # Issue #143: where the hook clip came from (first scene at render
+    # time; real plans number scenes from 1, so take the min idx).
+    _plan_scenes = (
+        _plan_json.get("scenes") if isinstance(_plan_json, dict) else None
+    )
+    _dict_scenes = [
+        s for s in (_plan_scenes or []) if isinstance(s, dict)
+    ]
+    _scene0 = min(
+        _dict_scenes,
+        key=lambda s: s.get("idx") if isinstance(s.get("idx"), int) else 1 << 30,
+        default=None,
+    )
+    _hook_src = (_scene0 or {}).get("asset_source")
+    metadata["hook_clip"] = {
+        "requested": bool(_form_opts.get("ai_hook_clip")),
+        "source": _hook_src if _hook_src in ("user-upload", "runway") else "none",
+        "scene_idx": (_scene0 or {}).get("idx", 0),
+    }
+
+    # Task #140: motion engine requested + what Remotion actually did
+    # (only recorded values; nothing is inferred).
+    if _form_opts.get("motion_engine"):
+        metadata["motion_engine"] = _form_opts["motion_engine"]
+    _rem = _plan_json.get("remotion") if isinstance(_plan_json, dict) else None
+    if isinstance(_rem, dict):
+        metadata["remotion"] = {
+            k: _rem[k] for k in ("enabled", "scenes_rendered", "fallbacks") if k in _rem
+        }
+
+    # Issue #147: per-stage render timing breakdown (non-fatal).
+    _stage_timings = _export_stage_timings(db, generation)
+    if _stage_timings:
+        metadata["stage_timings"] = _stage_timings
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
