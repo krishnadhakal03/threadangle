@@ -51,7 +51,7 @@ from pathlib import Path
 
 from utils.evidence_director import all_sourced_or_flagged
 from utils.video_encoder import (
-    DEFAULT_DURATION_TOLERANCE_S,
+    duration_tolerance_s,
     EXPECTED_HEIGHT,
     EXPECTED_WIDTH,
     validate_output,
@@ -64,11 +64,10 @@ logger = logging.getLogger("threadangle.quality_evaluator")
 
 FRAME_WIDTH = 1080
 FRAME_HEIGHT = 1920
-# T2 duration tolerance shares the validation bar (video_encoder): a
-# gross-mismatch guard only. Sub-second drift is normalized away before
-# QA runs, so T2 must not export-block a render that passed validation
-# on the same drift (L2 fix).
-DURATION_TOLERANCE_S = DEFAULT_DURATION_TOLERANCE_S
+# T2 duration tolerance is video_encoder.duration_tolerance_s():
+# max(1.5s, 10% of planned) — one shared definition (#163). A
+# gross-mismatch guard only; T2 must not block a render that passed
+# validation on the same drift.
 AV_OFFSET_MAX_S = 0.1
 MAX_SILENT_STRETCH_S = 0.5
 SILENCE_NOISE_DB = -50
@@ -661,8 +660,9 @@ def _caption_band_contrast(video_path: str, ass: dict, tmp_dir: Path) -> tuple[s
 def _check_t1_t2(video_path: str, planned_duration_s: float | None, probe: dict | None) -> tuple[dict, dict]:
     """T1 resolution/aspect + T2 duration, reusing
     ``video_encoder.validate_output()``."""
+    tolerance = duration_tolerance_s(planned_duration_s)
     validation = validate_output(
-        video_path, planned_duration_s, tolerance_s=DURATION_TOLERANCE_S
+        video_path, planned_duration_s, tolerance_s=tolerance
     )
     details = validation.get("details") or {}
     width, height = details.get("width"), details.get("height")
@@ -697,10 +697,10 @@ def _check_t1_t2(video_path: str, planned_duration_s: float | None, probe: dict 
                 f"duration could not be probed for {video_path}",
                 {"planned_duration_s": planned_duration_s},
             )
-        elif abs(duration - float(planned_duration_s)) <= DURATION_TOLERANCE_S:
+        elif abs(duration - float(planned_duration_s)) <= tolerance:
             t2 = _check(
                 "T2", "duration", "technical", "pass", 1.0,
-                f"duration {duration:.2f}s within ±{DURATION_TOLERANCE_S}s "
+                f"duration {duration:.2f}s within ±{tolerance:.2f}s "
                 f"of planned {float(planned_duration_s):.2f}s",
                 {"duration_s": round(duration, 3), "planned_duration_s": planned_duration_s},
             )
@@ -710,7 +710,7 @@ def _check_t1_t2(video_path: str, planned_duration_s: float | None, probe: dict 
                 f"duration {duration:.2f}s differs from planned "
                 f"{float(planned_duration_s):.2f}s by "
                 f"{abs(duration - float(planned_duration_s)):.2f}s "
-                f"(tolerance ±{DURATION_TOLERANCE_S}s)",
+                f"(tolerance ±{tolerance:.2f}s)",
                 {"duration_s": round(duration, 3), "planned_duration_s": planned_duration_s},
             )
     return t1, t2
@@ -1144,8 +1144,9 @@ def evaluate_creative(
     caption_words=None,
     reveals=None,
     word_timings=None,
+    thumbnail_path: str | None = None,
 ) -> list[dict]:
-    """Run C1–C8 on the Shot Plan (+ audio metrics from T3). Pure
+    """Run C1–C8 (+ C9 thumbnail safe-zone when a thumbnail is given) on the Shot Plan (+ audio metrics from T3). Pure
     text/file math — deterministic, no model calls."""
     scenes = [_scene_dict(s) for s in (scenes or [])]
     checks: list[dict] = []
@@ -1442,7 +1443,36 @@ def evaluate_creative(
                        ],
                    })
         )
+    # C9 — Shorts safe-zone for the 16:9 thumbnail (issue #144). Flag-only:
+    # the thumbnail is a separate asset from the MP4, so a bad one is a
+    # loud review note in the report, not a block on exporting the video.
+    if thumbnail_path:
+        checks.append(_check_c9_thumbnail(thumbnail_path))
     return checks
+
+
+def _check_c9_thumbnail(thumbnail_path: str) -> dict:
+    name = "thumbnail Shorts safe-zone"
+    try:
+        from PIL import Image
+        from utils.thumbnail_safezone import check_thumbnail_safezone
+
+        with Image.open(thumbnail_path) as im:
+            w, h = im.size
+        if h > w:
+            return _check("C9", name, "creative", "skipped", None,
+                          "portrait thumbnail — the 16:9 Shorts-shelf crop does not apply", {})
+        res = check_thumbnail_safezone(thumbnail_path)
+    except Exception as exc:  # noqa: BLE001 — a check error must not break QA
+        return _check("C9", name, "creative", "skipped", None,
+                      f"thumbnail not checked: {exc}"[:200], {})
+    if res["passed"]:
+        return _check("C9", name, "creative", "pass", 1.0,
+                      "thumbnail text is inside the Shorts center band with clearance",
+                      {"bbox": res["bbox"]})
+    return _check("C9", name, "creative", "flag", 0.0,
+                  "thumbnail text fails the Shorts safe-zone: " + "; ".join(res["violations"]),
+                  {"bbox": res["bbox"], "violations": res["violations"]})
 
 
 # ── Report assembly + override ───────────────────────────────────────────────
@@ -1460,6 +1490,7 @@ def evaluate_video(
     tmp_dir: str | Path | None = None,
     reveals=None,
     word_timings=None,
+    thumbnail_path: str | None = None,
 ) -> dict:
     """Evaluate one rendered video and return the full QA report dict.
 
@@ -1484,6 +1515,7 @@ def evaluate_video(
         caption_words=caption_words,
         reveals=reveals,
         word_timings=word_timings,
+        thumbnail_path=thumbnail_path,
     )
     failed = [c["id"] for c in technical if c["status"] == "fail"]
     flagged = [c["id"] for c in creative if c["status"] == "flag"]

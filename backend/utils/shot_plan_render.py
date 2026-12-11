@@ -117,9 +117,12 @@ from utils.render_guard import (
     release_render_slot,
     run_with_render_timeout,
 )
+from utils import remotion_render
 from utils.render_stages import (
     db_path_from_session_url,
+    format_stage_breakdown,
     record_stage_timing,
+    stage_breakdown,
     resolve_db_path,
     tts_stage_name,
 )
@@ -130,6 +133,7 @@ from utils.quality_evaluator import (
     report_to_json,
 )
 from utils.runwayml_client import RunwayMLClient
+from utils.voice_presets import resolve_voice_preset
 from utils.video_encoder import normalize_output_duration, validate_output
 from utils.local_image import parse_sdxl_seed
 from utils.local_upscale import upscale_plate
@@ -627,6 +631,202 @@ def _plan_caption_style(plan) -> str:
         return DEFAULT_CAPTION_STYLE
 
 
+def _plan_form_options(plan) -> dict:
+    """Form options stored on the plan (story_json ``form_options``,
+    issue #145); {} for plans without any — they render as before."""
+    try:
+        story = json.loads(plan.story_json or "null")
+    except (TypeError, ValueError):
+        return {}
+    opts = story.get("form_options") if isinstance(story, dict) else None
+    return opts if isinstance(opts, dict) else {}
+
+
+def build_voice_request(text: str, form_options: dict | None) -> VoiceGenRequest:
+    """TTS request from the form's voice options. No options -> the
+    exact defaults used before #145."""
+    opts = form_options or {}
+    kwargs: dict = {}
+    voice_id = str(opts.get("voice_id") or "").strip()
+    if voice_id:
+        kwargs["voice_id"] = voice_id
+    if opts.get("tts_provider") == "free":
+        kwargs["force_free"] = True
+    if opts.get("voice_preset"):
+        # #152: a free Edge voice. Resolution errors propagate (fail
+        # loudly — never silently render the default voice). The preset
+        # takes precedence over the raw voice_id and never spends
+        # ElevenLabs credits.
+        preset = resolve_voice_preset(opts["voice_preset"])
+        kwargs["edge_voice"] = preset["edge_voice"]
+        kwargs["edge_rate"] = preset["edge_rate"]
+        kwargs["force_free"] = True
+    return VoiceGenRequest(text=text, **kwargs)
+
+
+def build_voice_delivery(
+    form_options: dict | None,
+    tts,
+    script_text: str,
+    measured_s: float,
+) -> dict:
+    """What was requested vs what was actually delivered (#152).
+    Recorded for every render so the actual voice is always on record."""
+    opts = form_options or {}
+    preset_key = opts.get("voice_preset") or None
+    preset = resolve_voice_preset(preset_key) if preset_key else None
+    requested_provider = (
+        preset["provider"] if preset else opts.get("tts_provider")
+    )
+    requested_voice = (
+        preset["edge_voice"] if preset else (opts.get("voice_id") or None)
+    )
+    words = len((script_text or "").split())
+    wpm = round(words / measured_s * 60, 1) if measured_s and measured_s > 0 else None
+    band = preset["narration_wpm"] if preset else None
+    in_band = (
+        band[0] <= wpm <= band[1] if (band and wpm is not None) else None
+    )
+    return {
+        "preset": preset_key,
+        "requested_provider": requested_provider,
+        "requested_voice": requested_voice,
+        "actual_provider": getattr(tts, "provider", None),
+        "actual_voice": getattr(tts, "voice", None),
+        "measured_s": round(measured_s, 3) if measured_s else measured_s,
+        "words": words,
+        "wpm": wpm,
+        "target_wpm": list(band) if band else None,
+        "in_band": in_band,
+    }
+
+
+async def _attach_voice_delivery(
+    factory, plan_id, generation_id, delivery: dict
+) -> None:
+    """Merge ``voice_delivery`` into ``generation.video_plan_json``.
+    Non-fatal: a finished render is never failed by this."""
+    try:
+        async with factory() as db:
+            generation = (
+                await db.execute(
+                    select(Generation).where(Generation.id == generation_id)
+                )
+            ).scalar_one()
+            plan_json = json.loads(generation.video_plan_json or "null")
+            if not isinstance(plan_json, dict):
+                plan_json = {}
+            plan_json["voice_delivery"] = delivery
+            generation.video_plan_json = json.dumps(plan_json)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[SHOTPLAN_RENDER] {plan_id} could not record voice "
+            f"delivery: {exc}"
+        )
+
+
+async def _attach_remotion_report(
+    factory, plan_id, generation_id, report: dict
+) -> None:
+    """Merge the ``remotion`` block into ``generation.video_plan_json``
+    (read back by the export metadata). Non-fatal, like voice delivery."""
+    try:
+        async with factory() as db:
+            generation = (
+                await db.execute(
+                    select(Generation).where(Generation.id == generation_id)
+                )
+            ).scalar_one()
+            plan_json = json.loads(generation.video_plan_json or "null")
+            if not isinstance(plan_json, dict):
+                plan_json = {}
+            plan_json["remotion"] = report
+            generation.video_plan_json = json.dumps(plan_json)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[SHOTPLAN_RENDER] {plan_id} could not record Remotion "
+            f"report: {exc}"
+        )
+
+
+#: Generation.thumbnail_text is String(50).
+_THUMBNAIL_TEXT_COLUMN_MAX = 50
+
+
+def column_thumbnail_text(text: str | None) -> str | None:
+    """Thumbnail text safe for the String(50) column (truncated)."""
+    text = (text or "").strip()
+    return text[:_THUMBNAIL_TEXT_COLUMN_MAX] or None
+
+
+def apply_thumbnail_text(
+    video_path: str, thumbnail_path: str | None, text: str | None
+) -> str | None:
+    """Overlay the form's thumbnail text on the thumbnail via the
+    existing ``render_thumbnail`` title helper. Returns the thumbnail
+    path; a missing text/thumbnail or an overlay failure keeps the
+    plain thumbnail (non-fatal, logged)."""
+    text = (text or "").strip()
+    if not text or not thumbnail_path or not Path(thumbnail_path).exists():
+        return thumbnail_path
+    try:
+        from utils.video_pipeline import render_thumbnail
+
+        return render_thumbnail(video_path, text, thumbnail_path) or thumbnail_path
+    except Exception as exc:  # noqa: BLE001
+        print(f"[SHOTPLAN_RENDER] thumbnail text overlay failed (non-fatal): {exc}")
+        return thumbnail_path
+
+
+async def _attach_stage_timings(
+    factory, plan_id, generation_id, stage_db_path, job_ids
+) -> None:
+    """Log the stage breakdown and patch it into ``qa_report_json``.
+
+    Non-fatal by contract: a completed render is never failed because
+    the breakdown could not be read or stored.
+    """
+    try:
+        breakdown = await asyncio.to_thread(
+            _read_breakdown, stage_db_path, job_ids
+        )
+        if breakdown is None:
+            return
+        print(
+            f"[SHOTPLAN_RENDER] {plan_id} stage timings: "
+            f"{format_stage_breakdown(breakdown)}"
+        )
+        async with factory() as db:
+            generation = (
+                await db.execute(
+                    select(Generation).where(Generation.id == generation_id)
+                )
+            ).scalar_one()
+            report = json.loads(generation.qa_report_json or "{}")
+            report["stage_timings"] = breakdown
+            generation.qa_report_json = report_to_json(report)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 — never fail a finished render
+        print(
+            f"[SHOTPLAN_RENDER] {plan_id} could not attach stage "
+            f"timings to the QA report: {exc}"
+        )
+
+
+def _read_breakdown(stage_db_path, job_ids):
+    import sqlite3
+
+    if stage_db_path is None:
+        return None
+    conn = sqlite3.connect(str(stage_db_path), timeout=10.0)
+    try:
+        return stage_breakdown(conn, job_ids)
+    finally:
+        conn.close()
+
+
 async def _render(plan_id: str, user_id: int, factory) -> dict:
     # ── Per-stage instrumentation (Phase 4, Gate 2) ───────────────
     # Every stage below records one row in render_stage_timings
@@ -641,7 +841,27 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
     stage_db_path = resolve_db_path()
     stage_job_id: str | int | None = None
 
+    # In-flight stage (name, perf_counter start): set by _begin(), cleared
+    # by _record(). If a stage raises before it records, the except
+    # handlers below write a FAILED row for it via _record_inflight_failure.
+    _inflight: dict = {"stage": None, "t": 0.0}
+
+    def _begin(stage: str, started_at: float) -> None:
+        _inflight["stage"] = stage
+        _inflight["t"] = started_at
+
+    def _record_inflight_failure(detail: str) -> None:
+        stage = _inflight["stage"]
+        if not stage:
+            return
+        _inflight["stage"] = None
+        try:
+            _record(stage, _inflight["t"], detail=f"FAILED: {detail}"[:500])
+        except Exception:  # noqa: BLE001 — instrumentation only
+            pass
+
     def _record(stage: str, started_at: float, detail: str | None = None) -> None:
+        _inflight["stage"] = None
         record_stage_timing(
             stage_db_path,
             job_id=stage_job_id,
@@ -699,6 +919,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
     # ── Worker-level checks, ALL before the slot is acquired ──────
     _t_worker_checks = time.perf_counter()
+    _begin("worker_checks", _t_worker_checks)
     # 1. The plan must have been approved. The endpoint moves an
     # approved plan to "rendering" before queueing this worker, so
     # both states mean "approved and queued"; anything else (draft /
@@ -708,14 +929,17 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             "Shot plan must be approved before it can render "
             f"(current status: {plan.status})"
         )
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
     if generation is None:
         error = "Shot plan has no render job (Generation) to render into"
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
     if not scenes:
         error = "Shot plan has no scenes to render"
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
 
@@ -741,6 +965,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             "Approve the hero scene or replace it with a stock / "
             "motion-plate asset."
         )
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
 
@@ -760,6 +985,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             f"(matched / fallback-approved): {blocked_list}. Approve "
             "the fallback or edit in a real asset first."
         )
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
 
@@ -767,6 +993,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
     async with factory() as db:
         if batch_id and await batch_is_cancelled(db, batch_id):
             error = "Render was cancelled before it started"
+            _record_inflight_failure(error)
             await _fail(factory, plan_id, user_id, error)
             return {"status": "failed", "error": error}
 
@@ -787,6 +1014,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
     )
     if t7["status"] == "fail":
         error = f"QA T7 — missing assets before render: {t7['detail']}"
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
 
@@ -794,10 +1022,12 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
     # ── Acquire the render slot BEFORE any TTS ─────────────────────
     _t_slot_acquire = time.perf_counter()
+    _begin("slot_acquire", _t_slot_acquire)
     try:
         token = await acquire_render_slot()
     except HTTPException as exc:
         error = f"Render slot unavailable: {exc.detail}"
+        _record_inflight_failure(error)
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
     _record("slot_acquire", _t_slot_acquire)
@@ -838,6 +1068,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         hero_clips: dict[int, str] = {}
         hero_credits: dict[int, float] = {}
         _t_hero = time.perf_counter()
+        _begin("hero", _t_hero)
         for hero in hero_scenes:
             async with factory() as db:
                 await _check_not_cancelled(db, batch_id)
@@ -880,6 +1111,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
         # ── TTS (production chain) ────────────────────────────────
         _t_tts = time.perf_counter()
+        _begin("tts", _t_tts)
         script_text = strip_script_labels(
             " ".join(
                 (s.narration_text or "").strip()
@@ -889,7 +1121,9 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         )
         if not script_text:
             raise RuntimeError("Shot plan has no narration text to speak")
-        tts = generate_voice(VoiceGenRequest(text=script_text))
+        tts = generate_voice(
+            build_voice_request(script_text, _plan_form_options(plan))
+        )
         audio_path = str(getattr(tts, "audio_file", "") or "")
         tts_provider = getattr(tts, "provider", None)
         if not audio_path or not Path(audio_path).exists():
@@ -903,8 +1137,14 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             _t_tts,
             detail=f"provider={tts_provider}",
         )
+        voice_delivery = build_voice_delivery(
+            _plan_form_options(plan), tts, script_text, measured_s
+        )
         print(
             f"[SHOTPLAN_RENDER] {plan_id} TTS provider={tts_provider} "
+            f"preset={voice_delivery['preset']} "
+            f"voice={voice_delivery['actual_voice']} "
+            f"wpm={voice_delivery['wpm']} "
             f"audio={audio_path} measured_s={measured_s:.2f}"
         )
 
@@ -914,6 +1154,53 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
         # ── Build ScenePlan rows + resolve clips ──────────────────
         _t_asset_prep = time.perf_counter()
+        _begin("asset_prep", _t_asset_prep)
+        # Task #140 (Gate 1 ADOPT-PARTIAL): Remotion replaces motion-plate
+        # scenes ONLY when the flag is on AND the form opted in. Anything
+        # else is the unchanged plate path — no Remotion code runs and no
+        # whisper pass is paid for.
+        _engine_requested = (
+            _plan_form_options(plan).get("motion_engine") == "remotion"
+        )
+        use_remotion = remotion_render.remotion_enabled() and _engine_requested
+        _has_plates = any(
+            (x.asset_source or "").strip() == "motion-plate" for x in scenes
+        )
+        remotion_skip_reason: str | None = None
+        remotion_words: list[dict] = []
+        remotion_reveals: list[dict] = []
+        remotion_rendered = 0
+        remotion_fallbacks: list[dict] = []
+        remotion_render_s = 0.0
+        if _engine_requested and not use_remotion:
+            remotion_skip_reason = (
+                "REMOTION_ENABLED is off on this server — Remotion was "
+                "requested but plates are used"
+            )
+            print(
+                f"[SHOTPLAN_RENDER] {plan_id} WARNING: motion_engine="
+                f"remotion requested but {remotion_skip_reason}"
+            )
+        elif use_remotion and _has_plates:
+            try:
+                # Reveals need word timings BEFORE asset_prep; same
+                # timing source captions use (whisper on the narration).
+                from utils.caption_generator import _whisper_word_timings
+
+                remotion_words = await asyncio.to_thread(
+                    _whisper_word_timings, audio_path
+                )
+                if not remotion_words:
+                    raise RuntimeError("whisper returned no word timings")
+            except Exception as exc:  # noqa: BLE001 — loud, then plates
+                use_remotion = False
+                remotion_skip_reason = (
+                    f"word timings unavailable ({type(exc).__name__}: {exc})"
+                )[:300]
+                print(
+                    f"[SHOTPLAN_RENDER] {plan_id} WARNING: Remotion "
+                    f"skipped — {remotion_skip_reason}; plates are used"
+                )
         scene_plans: list[ScenePlan] = []
         for s in scenes:
             scene_plans.append(
@@ -946,6 +1233,49 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 if retry_clip:
                     scene_plan.clip_path = retry_clip
                 else:
+                    if use_remotion:
+                        # Opt-in Remotion segment; ANY failure falls
+                        # back to the Pillow plate below, loudly.
+                        _template = remotion_render.template_for_part(s.part)
+                        try:
+                            _props, _reveals = remotion_render.build_scene_props(
+                                {
+                                    "idx": s.idx,
+                                    "part": s.part,
+                                    "on_screen_text": s.on_screen_text,
+                                    "narration_text": s.narration_text,
+                                    "start_s": s.start_s,
+                                    "end_s": s.end_s,
+                                },
+                                remotion_words,
+                                _template,
+                            )
+                            _seg = await asyncio.to_thread(
+                                remotion_render.render_remotion_segment,
+                                _props,
+                                _template,
+                                RAW_DIR / f"{run_id}_scene_{scene_plan.idx}_remotion.mp4",
+                                run_id,
+                            )
+                            scene_plan.clip_path = str(_seg["path"])
+                            remotion_reveals.extend(_reveals)
+                            remotion_rendered += 1
+                            remotion_render_s += float(_seg.get("render_s") or 0.0)
+                        except Exception as exc:  # noqa: BLE001
+                            _reason = f"{type(exc).__name__}: {exc}"[:300]
+                            remotion_fallbacks.append(
+                                {"scene_idx": int(s.idx), "reason": _reason}
+                            )
+                            print(
+                                f"[SHOTPLAN_RENDER] {plan_id} WARNING: Remotion "
+                                f"failed for scene {s.idx} ({_template}): "
+                                f"{_reason} — falling back to the plate"
+                            )
+                    elif remotion_skip_reason:
+                        remotion_fallbacks.append(
+                            {"scene_idx": int(s.idx), "reason": remotion_skip_reason}
+                        )
+                if not scene_plan.clip_path:
                     # The plate does not exist until render: build it now
                     # from the scene's on-screen text (the fallback the
                     # user approved). CTA gets the CTA card, the rest the
@@ -1062,6 +1392,23 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 _source_counts.get((s.asset_source or "").strip() or "unknown", 0)
                 + 1
             )
+        if _engine_requested:
+            # Child row (dotted names nest under the parent): total
+            # Remotion render seconds + what happened per scene.
+            record_stage_timing(
+                stage_db_path,
+                job_id=stage_job_id,
+                stage="asset_prep.remotion",
+                started_at=_t_asset_prep,
+                duration_ms=remotion_render_s * 1000.0,
+                detail=json.dumps(
+                    {
+                        "scenes_rendered": remotion_rendered,
+                        "fallbacks": remotion_fallbacks,
+                    },
+                    sort_keys=True,
+                )[:500],
+            )
         _record(
             "asset_prep",
             _t_asset_prep,
@@ -1093,6 +1440,16 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         video_path = str(render.get("video_path", "") or "")
         if not video_path or not Path(video_path).exists():
             raise RuntimeError("Video assembly produced no file")
+        # Issue #145: the form's thumbnail text goes through the
+        # existing title overlay before QA / export see the thumbnail.
+        _thumb_text = _plan_form_options(plan).get("thumbnail_text")
+        if _thumb_text:
+            render["thumbnail_path"] = await asyncio.to_thread(
+                apply_thumbnail_text,
+                video_path,
+                render.get("thumbnail_path"),
+                _thumb_text,
+            )
         video_dur = _ffprobe_duration(video_path)
         print(
             f"[SHOTPLAN_RENDER] {plan_id} assembled {video_path} "
@@ -1101,6 +1458,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
 
         # ── Success: Generation + plan + costs ────────────────────
         _t_finalize = time.perf_counter()
+        _begin("finalize", _t_finalize)
         async with factory() as db:
             plan = (
                 await db.execute(
@@ -1122,6 +1480,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             # marked done.
             planned_s = plan.planned_duration_s or measured_s
             _t_validation = time.perf_counter()
+            _begin("validation", _t_validation)
             # L2 fix: assembly drift is normal (narration runs a little
             # long), so trim/pad the file to planned BEFORE validating
             # — a good render must not fail on sub-second drift. A
@@ -1136,6 +1495,16 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 print(
                     f"[SHOTPLAN_RENDER] {plan_id} duration normalized: "
                     f"{normalization.get('reason')}"
+                )
+            # #148 (T6): caption words were timed against the full
+            # narration; fit them to the video as finally trimmed.
+            if render.get("caption_words"):
+                from utils.caption_generator import (
+                    clamp_caption_words_to_duration,
+                )
+
+                render["caption_words"] = clamp_caption_words_to_duration(
+                    render["caption_words"], video_dur
                 )
             validation = await asyncio.to_thread(
                 validate_output, video_path, planned_s
@@ -1153,6 +1522,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     "1080x1920, audio present"
                 ),
             )
+            _begin("finalize", _t_finalize)
             print(
                 f"[SHOTPLAN_RENDER] {plan_id} output validated "
                 f"({validation['details'].get('duration_s', 0):.2f}s, "
@@ -1165,6 +1535,8 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             # completes with its report attached. The evaluation
             # itself must never fail the render: an evaluator error
             # stores an error report and logs loudly instead.
+            _t_qa = time.perf_counter()
+            _qa_failure: str | None = None
             try:
                 qa_report = await asyncio.to_thread(
                     evaluate_video,
@@ -1189,8 +1561,17 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     # Issue #142: the word-timing list reaches T6, not
                     # just the ASS file. None (no list) stays skipped.
                     caption_words=render.get("caption_words") or None,
+                    # Task #140: C4 checks Remotion reveals against the
+                    # word timings; unchanged (None) otherwise.
+                    reveals=remotion_reveals if remotion_rendered else None,
+                    word_timings=remotion_words if remotion_rendered else None,
+                    thumbnail_path=(
+                        str(Path(video_path).with_suffix(".jpg"))
+                        if Path(video_path).with_suffix(".jpg").exists() else None
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 — report, don't fail
+                _qa_failure = f"FAILED: {type(exc).__name__}: {exc}"[:200]
                 print(
                     f"[SHOTPLAN_RENDER] {plan_id} QA evaluation "
                     f"failed: {exc} — storing an error report"
@@ -1215,6 +1596,8 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                     "evaluation_error": str(exc)[:500],
                     "disclaimer": QA_DISCLAIMER,
                 }
+            _record("qa", _t_qa, detail=_qa_failure)
+            _begin("finalize", _t_finalize)
             generation.qa_report_json = report_to_json(qa_report)
             print(
                 f"[SHOTPLAN_RENDER] {plan_id} QA report: "
@@ -1225,6 +1608,11 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             generation.status = "success"
             generation.video_file = video_path
             generation.video_thumbnail = render.get("thumbnail_path")
+            _form_thumb = column_thumbnail_text(
+                _plan_form_options(plan).get("thumbnail_text")
+            )
+            if _form_thumb:
+                generation.thumbnail_text = _form_thumb
             generation.video_duration_seconds = (
                 int(round(video_dur))
                 if video_dur > 0
@@ -1311,6 +1699,22 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
             if batch_id:
                 await refresh_batch_progress(db, batch_id)
             _record("finalize", _t_finalize)
+        await _attach_voice_delivery(
+            factory, plan_id, generation_id, voice_delivery
+        )
+        if _engine_requested:
+            await _attach_remotion_report(
+                factory, plan_id, generation_id,
+                {
+                    "enabled": remotion_render.remotion_enabled(),
+                    "scenes_rendered": remotion_rendered,
+                    "fallbacks": remotion_fallbacks,
+                },
+            )
+        await _attach_stage_timings(
+            factory, plan_id, generation_id, stage_db_path,
+            [batch_id, generation_id],
+        )
         return {
             "status": "done",
             "video_file": video_path,
@@ -1323,6 +1727,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         # is released by the finally below.
         release_gpu_memory()
         print(f"[SHOTPLAN_RENDER] {plan_id} CANCELLED mid-render")
+        _record_inflight_failure("cancelled")
         await _fail(factory, plan_id, user_id, "cancelled")
         return {"status": "failed", "error": "cancelled"}
     except Exception as exc:
@@ -1331,6 +1736,7 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
         # session may hold a failed transaction.
         error = str(exc)[:500]
         print(f"[SHOTPLAN_RENDER] {plan_id} FAILED: {error}")
+        _record_inflight_failure(f"{type(exc).__name__}: {error}")
         await _fail(factory, plan_id, user_id, error)
         return {"status": "failed", "error": error}
     finally:

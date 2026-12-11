@@ -1200,6 +1200,36 @@ def _get_faster_whisper_model(
     return _FW_MODEL
 
 
+def clamp_caption_words_to_duration(words, duration_s, *, min_len: float = 0.02) -> list:
+    """Fit Whisper word timings to the FINAL video length (#148 / T6).
+
+    Captions are timed against the full narration, but the render
+    trims/pads the video to the planned duration afterwards
+    (``normalize_output_duration``). A word that genuinely runs past
+    the cut is truncated to the cut; a word that starts at/after the
+    cut is not in the video at all and is dropped. Nothing is shifted
+    earlier and no timestamp is invented — starts and in-range ends
+    are untouched.
+    """
+    if duration_s is None:
+        return [dict(w) for w in (words or [])]
+    limit = float(duration_s)
+    out = []
+    for w in words or []:
+        try:
+            start, end = float(w["start"]), float(w["end"])
+        except (KeyError, TypeError, ValueError):
+            out.append(dict(w))  # malformed: leave for the QA validator to flag
+            continue
+        if start >= limit - min_len:
+            continue
+        item = dict(w)
+        if end > limit:
+            item["end"] = round(limit, 3)
+        out.append(item)
+    return out
+
+
 def _whisper_word_timings(audio_path: str, start_offset: float = 0.0) -> List[dict]:
     """
     Use faster-whisper for word timestamps.
