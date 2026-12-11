@@ -1,0 +1,50 @@
+{
+  "beats": [
+    {
+      "instruction": "State the myth as a bold claim and say the picked hook verbatim as the opening line, then at most one short sentence. This is the first 3 seconds — the viewer decides here.",
+      "label": "Claim",
+      "min_seconds": 2,
+      "role": "hook",
+      "target_seconds": 4
+    },
+    {
+      "instruction": "Give the basics in plain words: what the myth says, why people believe it, and what the sourced data actually measures. Use only facts from the provided sources — no invented numbers.",
+      "label": "Basics",
+      "min_seconds": 3,
+      "role": "tension",
+      "target_seconds": 8
+    },
+    {
+      "instruction": "The twist / counterfactual: what the data shows that contradicts the myth, or what would happen if the myth were true. Build the turn; cite only sourced facts.",
+      "label": "Twist",
+      "min_seconds": 4,
+      "role": "tension",
+      "target_seconds": 10
+    },
+    {
+      "instruction": "Give the verdict in one line (myth, partly true, or true — per the data), then end with a dare that loops the video: try it, then comment your result below.",
+      "label": "Verdict + dare",
+      "min_seconds": 3,
+      "role": "loop",
+      "target_seconds": 8
+    }
+  ],
+  "default_target_seconds": 30,
+  "description": "Myth vs Data 4-beat arc: claim → basics → twist/counterfactual → verdict + dare. Narration 150-165 WPM, ~0.65s beat pauses.",
+  "display_name": "Myth vs Data",
+  "dry_run_templates": {
+    "Basics": "Placeholder basics for {topic}: what the myth says and what the sources measure. Replace with your sourced facts.",
+    "Twist": "Placeholder twist for {topic}: what the data shows against the myth. Add your own sourced evidence before you render.",
+    "Verdict + dare": "Placeholder verdict for {topic}. Try it yourself, then comment your result below."
+  },
+  "extend_lines": {
+    "loop": "Try it yourself and comment your result below.",
+    "tension": "Check the sources before you decide."
+  },
+  "name": "myth_vs_data",
+  "trim_priority": [
+    "tension",
+    "loop",
+    "hook"
+  ]
+}
