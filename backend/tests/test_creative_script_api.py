@@ -9,7 +9,7 @@ Covers backend/routes/creative.py (script + calibration endpoints):
     cost ledgered as provider="anthropic";
   * parse failure: malformed model output → 400, no partial write;
   * validation + ownership + auth;
-  * GET /tts-calibration: current constants, honestly unmeasured;
+  * GET /tts-calibration: current constants, measured with provenance;
   * POST /tts-calibration: re-measurement (patched) returns old vs new;
     failure → 502 with the constants untouched.
 
@@ -218,9 +218,9 @@ def test_dry_run_script_zero_provider_calls(scratch_db, monkeypatch):
             "result_reveal_last_3s",
             "loop_dare_ending",
         }
-        # Calibration provenance is honest: unmeasured on this VM.
-        assert body["calibration"]["measured"] is False
-        assert "UNMEASURED" in body["calibration"]["provenance"]
+        # Calibration provenance is honest: measured Dec 11, 2026.
+        assert body["calibration"]["measured"] is True
+        assert body["calibration"]["provenance"].startswith("MEASURED ")
 
     assert _count(session_factory, CostLedger) == []
     assert _count(session_factory, Generation) == []
@@ -435,7 +435,7 @@ def test_script_unauthenticated_is_401(scratch_db):
 
 # ── TTS calibration endpoints ───────────────────────────────────────────────
 
-def test_get_tts_calibration_reports_unmeasured(scratch_db, monkeypatch):
+def test_get_tts_calibration_reports_measured(scratch_db, monkeypatch):
     override_get_db, session_factory, owner_id, _ = scratch_db
     app = _make_app(override_get_db, owner_id)
 
@@ -443,8 +443,8 @@ def test_get_tts_calibration_reports_unmeasured(scratch_db, monkeypatch):
         resp = client.get("/api/creative/tts-calibration")
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body["measured"] is False
-        assert "UNMEASURED" in body["provenance"]
+        assert body["measured"] is True
+        assert body["provenance"].startswith("MEASURED ")
         assert body["voice"] == "en-US-GuyNeural"
         assert body["corpus_sha"] == (
             "bf49445c6a59c8f5ee8bbd3ec5f3e4bffe8b6dbf78cc61612333fa25a1988463"
@@ -462,13 +462,13 @@ def test_get_tts_calibration_reports_every_provider(scratch_db, monkeypatch):
     assert prov["gtts"]["measured"] is True
     assert prov["pyttsx3"]["measured"] is True
     assert "MEASURED" in prov["pyttsx3"]["provenance"]
+    assert prov["edge"]["measured"] is True
     # Gated providers are never presented as measured.
-    assert prov["edge"]["measured"] is False
     assert prov["kokoro"]["measured"] is False
     assert prov["elevenlabs"]["measured"] is False
     assert "wpm_median" not in prov["elevenlabs"]
     # Backward-compatible top-level fields are still the Edge set.
-    assert body["measured"] is prov["edge"]["measured"] is False
+    assert body["measured"] is prov["edge"]["measured"] is True
 
 
 def test_post_tts_calibration_returns_old_vs_new(scratch_db, monkeypatch):

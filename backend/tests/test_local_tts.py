@@ -348,7 +348,7 @@ def test_measure_wav_duration_seconds(tmp_path):
     assert measure_wav_duration_seconds(out) == 1.0
 
 
-# ── Calibration constants: Kokoro UNMEASURED, Edge untouched ─────────────
+# ── Calibration constants: Kokoro UNMEASURED, Edge measured ──────────────
 
 
 def test_kokoro_constants_are_unmeasured_placeholders():
@@ -379,7 +379,7 @@ def test_kokoro_constants_are_unmeasured_placeholders():
     assert calib["voice"] == "af_heart"
 
 
-def test_edge_constants_untouched():
+def test_edge_constants_measured():
     from utils.tts_calibration import (
         CHARS_PER_SEC,
         MEASURED,
@@ -387,10 +387,10 @@ def test_edge_constants_untouched():
         WPM_MEDIAN,
     )
 
-    assert WPM_MEDIAN == 157.89
-    assert CHARS_PER_SEC == 14.58
+    assert WPM_MEDIAN == 162.47
+    assert CHARS_PER_SEC == 15.93
     assert VOICE == "en-US-GuyNeural"
-    assert MEASURED is False
+    assert MEASURED is True
 
 
 def test_estimate_seconds_provider_kokoro_selects_kokoro_set(monkeypatch):
@@ -439,8 +439,8 @@ def test_kokoro_write_rewrites_only_kokoro_block(tmp_path, monkeypatch):
     assert 'KOKORO_VERSION: str | None = "0.9.4"' in rewritten
     assert "kokoro 0.9.4" in rewritten
     # The Edge block is byte-identical.
-    assert "WPM_MEDIAN: float = 157.89" in rewritten
-    assert "MEASURED: bool = False" in rewritten
+    assert "WPM_MEDIAN: float = 162.47" in rewritten
+    assert "MEASURED: bool = True" in rewritten
     before = real_text.split("# BEGIN KOKORO GENERATED CONSTANTS")[0]
     after = real_text.split("# END KOKORO GENERATED CONSTANTS")[1]
     assert rewritten.startswith(before)

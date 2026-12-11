@@ -3,9 +3,9 @@
 Covers ``backend/utils/tts_calibration.py`` (math + constants) and
 ``backend/scripts/calibrate_tts.py`` (constants-file rewrite).
 
-Calibration status: the constants on this VM are UNMEASURED — Edge TTS
-was unreachable from this VM (see ``scripts/calibrate_tts.py``
-docstring). So every duration below is a FIXTURE, labelled as such:
+Calibration status: Edge constants are MEASURED (Dec 11, 2026, live
+synthesis via the websockets transport); Kokoro remains unmeasured.
+Fixture durations below exercise the MATH, labelled as such:
 fixture durations exercise the MATH (median, residual, estimate,
 cross-check) to exact expected values; they are never presented as
 measurements. The ±10% check against LIVE synthesis is laptop
@@ -110,24 +110,21 @@ def test_corpus_word_counts_are_the_computed_ones():
     assert stats["corpus_sha"] == CORPUS_SHA
 
 
-# ── Constants honesty (unmeasured on this VM) ───────────────────────────────
+# ── Constants honesty (Edge measured Dec 11, 2026) ──────────────────────────
 
-def test_constants_are_honestly_marked_unmeasured():
-    """While Edge TTS is unreachable here, the constants must say so —
-    nothing downstream may mistake the placeholder for a measurement."""
-    assert MEASURED is False
-    assert "UNMEASURED" in PROVENANCE
-    assert "pending laptop synthesis" in PROVENANCE
+def test_edge_constants_are_measured_with_provenance():
+    """Edge constants come from a real synthesis run (calibrate_tts.py
+    --provider edge) and must carry their provenance."""
+    assert MEASURED is True
+    assert PROVENANCE.startswith("MEASURED ")
     calibration = get_calibration()
-    assert calibration["measured"] is False
+    assert calibration["measured"] is True
     assert calibration["corpus_sha"] == CORPUS_SHA
-    assert calibration["measured_at"] is None
-    assert calibration["worst_residual_pct"] is None
-    # Placeholder derivation is documented, not hidden: 60 / 0.38.
-    assert WPM_MEDIAN == pytest.approx(60 / 0.38, abs=0.01)
-    assert CHARS_PER_SEC == pytest.approx(
-        (60 / 0.38) / 60 * (770 / 139), abs=0.01
-    )
+    assert calibration["measured_at"]
+    assert calibration["worst_residual_pct"] is not None
+    # Plausible narration pace, faster than the old 157.89 placeholder.
+    assert 120 < WPM_MEDIAN < 200
+    assert CHARS_PER_SEC > 0
 
 
 # ── Calibration math (fixture durations → exact values) ─────────────────────
@@ -291,7 +288,7 @@ def test_gtts_constants_are_measured_with_provenance():
     assert cal["gtts_version"]
     assert cal["measured_at"]
     assert cal["corpus_sha"] == CORPUS_SHA
-    # Slower than the unmeasured Edge placeholder (~157.89 WPM).
+    # Slower than measured Edge (~162 WPM).
     assert cal["wpm_median"] < WPM_MEDIAN
 
 
@@ -358,9 +355,9 @@ def test_estimate_seconds_pyttsx3_uses_pyttsx3_constants():
 @pytest.mark.parametrize(
     "recorded,expected_set,measured",
     [
-        ("edge", "edge", False),
-        ("edge_tts", "edge", False),  # what voice_gen records
-        ("EDGE_TTS", "edge", False),
+        ("edge", "edge", True),
+        ("edge_tts", "edge", True),  # what voice_gen records
+        ("EDGE_TTS", "edge", True),
         ("gtts", "gtts", True),
         ("pyttsx3", "pyttsx3", True),
         ("kokoro", "kokoro", False),
