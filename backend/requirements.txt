@@ -23,5 +23,6 @@ pillow
 opencv-python
 faster-whisper
 gTTS==2.5.4
-edge-tts==7.2.1
+edge-tts==7.4.2
+websockets>=17,<18
 pyttsx3==2.90
