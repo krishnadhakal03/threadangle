@@ -176,6 +176,8 @@ def _normalize_word_token(token: str) -> str:
     - strip punctuation
     """
     t = str(token or "").lower()
+    # Whisper emits "%" as its own token; scripts spell "percent".
+    t = t.replace("%", "percent")
     # Dash normalization
     t = (
         t.replace("—", "-")
@@ -185,26 +187,47 @@ def _normalize_word_token(token: str) -> str:
     )
     # Apostrophe normalization
     t = t.replace("’", "'").replace("`", "'")
-    # Remove punctuation (keep alnum + apostrophe), then normalize small number words.
+    # Remove punctuation (keep alnum + apostrophe), then normalize
+    # number words: Whisper emits digits ("30", "45", "65") while
+    # scripts spell them out ("thirty", "forty-five", "sixty-five" ->
+    # "sixtyfive" after punctuation strip). Without this, one number
+    # word fails alignment and poisons the whole scene's timings.
     t = re.sub(r"[^a-z0-9']+", "", t)
-    number_words = {
-        "zero": "0",
-        "one": "1",
-        "two": "2",
-        "three": "3",
-        "four": "4",
-        "five": "5",
-        "six": "6",
-        "seven": "7",
-        "eight": "8",
-        "nine": "9",
-        "ten": "10",
-    }
+    t = _number_word_to_digits(t)
     homophone_words = {
         "eye": "ai",
+        # Whisper routinely swaps than/then; in sequential alignment
+        # they are the same slot. Live miss Dec 11, 2026.
+        "then": "than",
     }
-    t = number_words.get(t, t)
     t = homophone_words.get(t, t)
+    return t
+
+
+_NUMBER_UNITS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19,
+}
+_NUMBER_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+
+def _number_word_to_digits(t: str) -> str:
+    """'thirty' -> '30', 'sixtyfive' -> '65'; non-numbers unchanged."""
+    if t in _NUMBER_UNITS:
+        return str(_NUMBER_UNITS[t])
+    if t in _NUMBER_TENS:
+        return str(_NUMBER_TENS[t])
+    for tens_word, tens_val in _NUMBER_TENS.items():
+        if t.startswith(tens_word):
+            rest = t[len(tens_word):]
+            if rest in _NUMBER_UNITS and 1 <= _NUMBER_UNITS[rest] <= 9:
+                return str(tens_val + _NUMBER_UNITS[rest])
     return t
 
 
@@ -291,6 +314,7 @@ def _match_scene_word_timings(
             if merged_found and found_at + 1 < len(all_word_timings):
                 matched_item["end"] = all_word_timings[found_at + 1].get("end", matched_item.get("end"))
             matched_item["word"] = expected_pairs[j][0]
+            matched_item["_expected_idx"] = j
             matched.append(matched_item)
             i = found_at + (2 if merged_found else 1)
             j += 1
@@ -367,20 +391,67 @@ def _match_scene_word_timings(
         end = max(raw_end, start + 0.12)
         if idx2 == len(matched) - 1:
             end = max(end, start + 0.12)
-        normalized.append({"word": item.get("word", ""), "start": round(start, 3), "end": round(end, 3)})
+        normalized.append({
+            "word": item.get("word", ""),
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "_expected_idx": item.get("_expected_idx"),
+        })
         cursor = end
 
     if not normalized or normalized[-1]["end"] <= normalized[0]["start"]:
         return None, start_index, aligned_words, confidence, "INVALID_CLAMP", "none"
 
-    # If the accepted match only anchored part of the subtitle, expand the full subtitle
-    # across the matched audio span so captions keep the original narration text.
+    # Partial alignment: matched words keep their REAL Whisper timings;
+    # only skipped script words are interpolated between their matched
+    # neighbours (and marked estimated). Replacing the whole scene
+    # with estimated timings because one word missed (e.g. a number
+    # word) fails T6 for every word in the scene.
     if aligned_words < expected_len:
-        span_start = normalized[0]["start"]
-        span_end = max(span_start + 0.3, normalized[-1]["end"])
-        normalized = _estimate_word_timings_in_window(text, span_start, span_end)
+        normalized = _fill_skipped_words(
+            expected_pairs, matched, normalized, scene_start, scene_end
+        )
 
+    for item in normalized:
+        item.pop("_expected_idx", None)
     return normalized, i, aligned_words, confidence, "OK", acceptance_mode
+
+
+def _fill_skipped_words(expected_pairs, matched, normalized, scene_start, scene_end):
+    """Full subtitle word list: real timings where matched, interpolated
+    (estimated) timings only for skipped script words."""
+    by_idx = {item.get("_expected_idx"): item for item in normalized}
+    out: List[dict] = []
+    total = len(expected_pairs)
+    for idx, (surface, _norm) in enumerate(expected_pairs):
+        if idx in by_idx:
+            item = dict(by_idx[idx])
+            item.pop("_expected_idx", None)
+            out.append(item)
+            continue
+        # Interpolate between previous emitted end and next matched start.
+        prev_end = out[-1]["end"] if out else float(scene_start)
+        next_start = None
+        for k in range(idx + 1, total):
+            if k in by_idx:
+                next_start = float(by_idx[k]["start"])
+                break
+        if next_start is None:
+            next_start = max(prev_end + 0.12, float(scene_end))
+        # Share the gap evenly among consecutive skipped words.
+        run = 1
+        while idx + run < total and (idx + run) not in by_idx:
+            run += 1
+        gap = max(0.12 * run, next_start - prev_end)
+        step = gap / run
+        start = prev_end
+        out.append({
+            "word": surface,
+            "start": round(start, 3),
+            "end": round(start + step, 3),
+            "estimated": True,
+        })
+    return out
 
 def _chunk_word_timings_phrase_aware(word_timings: List[dict], max_words: int = _CHUNK_SIZE) -> List[List[dict]]:
     """Chunk timings with punctuation-aware boundaries for better mobile readability."""
