@@ -14,15 +14,13 @@ Per-provider status (task #148, 2026-12-11):
 * ``pyttsx3`` — MEASURED (#148), production path: rate 180, default
   voice, WAV + ``_post_process_voice``; duration of the post-processed
   file.
-* ``edge`` (``edge_tts``) — UNMEASURED placeholder. GATED on the user's
-  network approval for speech.platform.bing.com (live Edge synthesis
-  is not permitted from this VM until then; the laptop is being
-  returned). Issue #148's Edge acceptance (MEASURED flips True, ±10%)
-  stays open until that approval.
+* ``edge`` (``edge_tts``) — MEASURED Dec 11, 2026 (issue #166/#167
+  websockets transport): 162.47 WPM median, en-US-GuyNeural,
+  edge-tts 7.4.2. Issue #148's Edge acceptance is met.
 * ``kokoro``  — UNMEASURED placeholder, dormant. GATED on installing
   kokoro + torch and the ~327MB model download (not on this VM).
 * ``elevenlabs`` — NO constants exist (paid API, no key, no spend).
-  ``estimate_seconds`` falls back to the Edge placeholder for it and
+  ``estimate_seconds`` falls back to the Edge constants for it and
   flags the estimate (``measured=False``, ``fallback=True``).
 
 (Original VM note, 2026-12-02: **UNMEASURED**. Edge TTS
@@ -88,26 +86,14 @@ CORPUS_SHA = hashlib.sha256("\n".join(CORPUS).encode("utf-8")).hexdigest()
 # ── Generated constants (measured) ─────────────────────────────────────────
 # BEGIN GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py
 # (and POST /api/creative/tts-calibration). Never edit by hand.
-#: Words per minute, median across the corpus. PLACEHOLDER (unmeasured):
-#: derived from the repo's existing caption-fallback pace
-#: ``_SECS_PER_WORD = 0.38`` (60 / 0.38), NOT a measured voice rate.
-WPM_MEDIAN: float = 157.89
-#: Characters per second, median across the corpus. PLACEHOLDER
-#: (unmeasured): WPM rate × corpus mean chars/word (770 / 139).
-CHARS_PER_SEC: float = 14.58
-#: Voice the constants were measured against (or would be).
+WPM_MEDIAN: float = 162.47
+CHARS_PER_SEC: float = 15.93
 VOICE: str = "en-US-GuyNeural"
-#: Date the constants were measured (ISO date), or None if unmeasured.
-MEASURED_AT: str | None = None
-#: edge-tts package version used for the measurement.
-EDGE_TTS_VERSION: str | None = None
-#: Worst per-sentence residual: max |sentence rate − median| / median,
-#: as a percentage. None while unmeasured.
-WORST_RESIDUAL_PCT: float | None = None
-#: False until a real synthesis run has populated the constants above.
-MEASURED: bool = False
-#: Plain-language provenance. Never present a placeholder as measured.
-PROVENANCE: str = "UNMEASURED — pending laptop synthesis"
+MEASURED_AT: str | None = "2026-12-11"
+EDGE_TTS_VERSION: str | None = "7.4.2"
+WORST_RESIDUAL_PCT: float | None = 27.17
+MEASURED: bool = True
+PROVENANCE: str = "MEASURED 2026-12-11 voice en-US-GuyNeural edge-tts 7.4.2 corpus bf49445c6a59"
 # END GENERATED CONSTANTS
 
 # ── Kokoro generated constants (measured) ──────────────────────────────
