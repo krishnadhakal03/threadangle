@@ -52,3 +52,11 @@ worldcup/cache/
 
 # Office lock/temp files
 ~$*
+
+# Task #146: agent tooling installed by scripts/install-tooling-skills.sh
+# (pinned, never vendored). Hand-written skills/agents stay trackable.
+.claude/skills/ffmpeg-skill/
+.claude/skills/remotion-*/
+.claude/skills/remocn/
+.claude/agents/scene-reviewer.md
+.claude/.tooling-tmp*/

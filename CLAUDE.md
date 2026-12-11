@@ -20,3 +20,8 @@
 ## Git Rules
 - Active branch: `feature/batch6-hook-visual`.
 - Make small, atomic commits after local tests pass.
+
+## Tooling skills
+- Claude Code tooling (not runtime deps): ffmpeg-skill, official Remotion skills, Remocn + scene-reviewer.
+- Record, pins, limits: `docs/tooling-skills.md`. Install/refresh with `bash scripts/install-tooling-skills.sh` (pinned, idempotent).
+- Installed content under `.claude/skills/` is gitignored — never commit it.
