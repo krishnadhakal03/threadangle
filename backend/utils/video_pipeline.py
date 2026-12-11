@@ -2721,6 +2721,53 @@ def _cache_path(url: str) -> Path:
     return CACHE_DIR / f"{digest}.mp4"
 
 
+def _stock_proxy_url() -> Optional[str]:
+    """Proxy for stock API/download traffic, from the environment.
+
+    ``STOCK_HTTPS_PROXY`` overrides; otherwise the standard proxy vars.
+    None on a normal laptop (direct connection, today's behavior).
+    """
+    for name in (
+        "STOCK_HTTPS_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ):
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return None
+
+
+def _stock_http_client(timeout=30.0, follow_redirects: bool = False) -> httpx.AsyncClient:
+    """HTTP client for stock search + clip downloads.
+
+    ``trust_env=False`` always: httpx parsing the process proxy env at
+    construction raises InvalidURL on a bracketed-IPv6 NO_PROXY entry
+    (e.g. "[::1]") before any request (L2 fix). The proxy is therefore
+    passed explicitly from the environment instead — on a machine
+    behind an egress proxy (this VM) direct connections die with
+    WRONG_VERSION_NUMBER, while a laptop with no proxy vars keeps the
+    direct local-first behavior. ``SSL_CERT_FILE`` (the egress CA
+    bundle) is honored for verification when present; verification is
+    never disabled.
+    """
+    verify: object = True
+    ca_bundle = os.getenv("SSL_CERT_FILE", "").strip()
+    if ca_bundle and os.path.isfile(ca_bundle):
+        verify = ca_bundle
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        trust_env=False,
+        proxy=_stock_proxy_url(),
+        verify=verify,
+    )
+
+
 async def _download_file(url: str, destination: Path, client: httpx.AsyncClient):
     destination.parent.mkdir(parents=True, exist_ok=True)
     cache_path = _cache_path(url)
@@ -2756,11 +2803,7 @@ async def _search_pexels_video(query: str, min_duration: float = 2.0, client: Op
         "size": "small",
     }
     close_client = client is None
-    # trust_env=False: the app is local-first and calls the stock APIs
-    # directly. With the default, httpx parses the process proxy env
-    # at construction — a NO_PROXY entry with bracketed IPv6 (e.g.
-    # "[::1]") raises InvalidURL before any request (L2 fix).
-    api_client = client or httpx.AsyncClient(timeout=30.0, trust_env=False)
+    api_client = client or _stock_http_client(timeout=30.0)
     try:
         res = await api_client.get("https://api.pexels.com/v1/videos/search", headers=headers, params=params)
         res.raise_for_status()
@@ -2845,7 +2888,7 @@ async def _search_pixabay_video(query: str, min_duration: float = 2.0, client: O
         "order": "popular",
     }
     close_client = client is None
-    api_client = client or httpx.AsyncClient(timeout=30.0, trust_env=False)
+    api_client = client or _stock_http_client(timeout=30.0)
     try:
         res = await api_client.get("https://pixabay.com/api/videos/", params=params)
         res.raise_for_status()
@@ -3022,11 +3065,8 @@ async def fetch_scene_clips(scenes: List[ScenePlan], run_id: str, mode: str = No
     timeout = httpx.Timeout(60.0, connect=10.0)
 
     import traceback
-    # trust_env=False: see the Pexels/Pixabay search helpers above —
-    # a bracketed-IPv6 NO_PROXY entry otherwise raises InvalidURL at
-    # client construction, before any request (L2 fix).
-    async with httpx.AsyncClient(
-        timeout=timeout, follow_redirects=True, trust_env=False
+    async with _stock_http_client(
+        timeout=timeout, follow_redirects=True
     ) as client:
         sem = asyncio.Semaphore(1 if mode in ("stock", "local_video") else 4)
         used_clips: set = set()  # Track used clips to avoid duplicates (Batch 2A)
