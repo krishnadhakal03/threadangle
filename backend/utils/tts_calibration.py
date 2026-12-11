@@ -8,7 +8,24 @@ broke Shorts 02/03/04). The calibration protocol is plan Appendix C:
 the production ``generate_edge_tts_sync()``, each MP3 timed with
 ffprobe, median words/sec + chars/sec + worst per-sentence residual.
 
-Calibration status on this VM (2026-12-02): **UNMEASURED**. Edge TTS
+Per-provider status (task #148, 2026-12-11):
+
+* ``gtts``    — MEASURED (#163).
+* ``pyttsx3`` — MEASURED (#148), production path: rate 180, default
+  voice, WAV + ``_post_process_voice``; duration of the post-processed
+  file.
+* ``edge`` (``edge_tts``) — UNMEASURED placeholder. GATED on the user's
+  network approval for speech.platform.bing.com (live Edge synthesis
+  is not permitted from this VM until then; the laptop is being
+  returned). Issue #148's Edge acceptance (MEASURED flips True, ±10%)
+  stays open until that approval.
+* ``kokoro``  — UNMEASURED placeholder, dormant. GATED on installing
+  kokoro + torch and the ~327MB model download (not on this VM).
+* ``elevenlabs`` — NO constants exist (paid API, no key, no spend).
+  ``estimate_seconds`` falls back to the Edge placeholder for it and
+  flags the estimate (``measured=False``, ``fallback=True``).
+
+(Original VM note, 2026-12-02: **UNMEASURED**. Edge TTS
 was unreachable from this VM in three attempts (see
 ``scripts/calibrate_tts.py`` docstring for the exact failures), so
 the constants below are PLACEHOLDERS, not measurements:
@@ -122,6 +139,32 @@ KOKORO_MEASURED: bool = False
 #: Plain-language provenance. Never present a placeholder as measured.
 KOKORO_PROVENANCE: str = "UNMEASURED — pending laptop synthesis (Kokoro af_heart)"
 # END KOKORO GENERATED CONSTANTS
+
+# ── pyttsx3 generated constants (measured) ─────────────────────────────
+# BEGIN PYTTSX3 GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py --provider pyttsx3
+# (never by the other provider runs). Never edit by hand.
+PYTTSX3_WPM_MEDIAN: float = 199.87
+PYTTSX3_CHARS_PER_SEC: float = 17.41
+PYTTSX3_VOICE: str = "default"
+PYTTSX3_MEASURED_AT: str | None = "2026-12-11"
+PYTTSX3_VERSION: str | None = "2.90"
+PYTTSX3_WORST_RESIDUAL_PCT: float | None = 21.88
+PYTTSX3_MEASURED: bool = True
+PYTTSX3_PROVENANCE: str = "MEASURED 2026-12-11 voice default pyttsx3 2.90 corpus bf49445c6a59"
+# END PYTTSX3 GENERATED CONSTANTS
+
+# ── gTTS generated constants (measured) ────────────────────────────────
+# BEGIN GTTS GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py --provider gtts
+# (never by the Edge or Kokoro runs). Never edit by hand.
+GTTS_WPM_MEDIAN: float = 146.86
+GTTS_CHARS_PER_SEC: float = 13.57
+GTTS_VOICE: str = "gtts-en"
+GTTS_MEASURED_AT: str | None = "2026-12-11"
+GTTS_VERSION: str | None = "2.5.4"
+GTTS_WORST_RESIDUAL_PCT: float | None = 19.84
+GTTS_MEASURED: bool = True
+GTTS_PROVENANCE: str = "MEASURED 2026-12-11 voice gtts-en gtts 2.5.4 corpus bf49445c6a59"
+# END GTTS GENERATED CONSTANTS
 
 #: Disagreement between the words-based and chars-based estimates above
 #: which the words-based figure wins and the disagreement is logged.
@@ -314,6 +357,78 @@ def get_kokoro_calibration() -> dict:
     }
 
 
+def get_gtts_calibration() -> dict:
+    """Current gTTS constants + provenance (#163), same shape as
+    :func:`get_kokoro_calibration`."""
+    return {
+        "wpm_median": GTTS_WPM_MEDIAN,
+        "chars_per_sec": GTTS_CHARS_PER_SEC,
+        "voice": GTTS_VOICE,
+        "measured_at": GTTS_MEASURED_AT,
+        "gtts_version": GTTS_VERSION,
+        "corpus_sha": CORPUS_SHA,
+        "worst_residual_pct": GTTS_WORST_RESIDUAL_PCT,
+        "measured": GTTS_MEASURED,
+        "provenance": GTTS_PROVENANCE,
+    }
+
+
+def get_pyttsx3_calibration() -> dict:
+    """Current pyttsx3 constants + provenance (#148), same shape as
+    :func:`get_gtts_calibration`."""
+    return {
+        "wpm_median": PYTTSX3_WPM_MEDIAN,
+        "chars_per_sec": PYTTSX3_CHARS_PER_SEC,
+        "voice": PYTTSX3_VOICE,
+        "measured_at": PYTTSX3_MEASURED_AT,
+        "pyttsx3_version": PYTTSX3_VERSION,
+        "corpus_sha": CORPUS_SHA,
+        "worst_residual_pct": PYTTSX3_WORST_RESIDUAL_PCT,
+        "measured": PYTTSX3_MEASURED,
+        "provenance": PYTTSX3_PROVENANCE,
+    }
+
+
+#: Provider names the product records (routes/voice_gen.py,
+#: utils/cost.py FREE_TTS_PROVIDERS) → constant set. ``edge_tts`` is
+#: what ``generate_voice`` records for Edge; ``edge`` is the legacy
+#: calibration name. ``free``/``silent`` are not voices.
+_PROVIDER_SET = {
+    "edge": "edge",
+    "edge_tts": "edge",
+    "gtts": "gtts",
+    "pyttsx3": "pyttsx3",
+    "kokoro": "kokoro",
+}
+
+
+def resolve_provider(provider: str | None) -> tuple[str, bool]:
+    """Map a recorded provider name to ``(constant_set, fallback)``.
+    Unknown/absent-constant providers (``elevenlabs``, ``free``, …)
+    return ``("edge", True)`` — the Edge placeholder, flagged."""
+    key = (provider or "edge").strip().lower()
+    if key in _PROVIDER_SET:
+        return _PROVIDER_SET[key], False
+    return "edge", True
+
+
+def get_all_calibrations() -> dict:
+    """Every provider's constant set, keyed by set name, for the API."""
+    return {
+        "edge": get_calibration(),
+        "gtts": get_gtts_calibration(),
+        "pyttsx3": get_pyttsx3_calibration(),
+        "kokoro": get_kokoro_calibration(),
+        "elevenlabs": {
+            "measured": False,
+            "provenance": (
+                "NO CONSTANTS — paid API, no key, no spend; estimates "
+                "fall back to the Edge placeholder, flagged"
+            ),
+        },
+    }
+
+
 @dataclass
 class DurationEstimate:
     """Per-beat duration estimate from the calibration constants."""
@@ -325,6 +440,9 @@ class DurationEstimate:
     seconds: float  # the chosen figure (words-based, per the plan)
     disagreement_pct: float
     cross_check_failed: bool  # True when the two disagree by >15%
+    calibration_set: str = "edge"  # constant set actually used
+    measured: bool = False  # that set's MEASURED flag (False if wpm override)
+    fallback: bool = False  # provider has no constants of its own
 
 
 def estimate_seconds(
@@ -336,8 +454,10 @@ def estimate_seconds(
 ) -> DurationEstimate:
     """Duration of ``text`` at the calibrated rate.
 
-    ``provider="kokoro"`` selects the Kokoro constant set
-    (``KOKORO_WPM_MEDIAN`` etc.); anything else uses the Edge set.
+    ``provider`` selects that provider's constant set (``edge_tts`` is
+    an alias of ``edge``); a provider with no constants (``elevenlabs``,
+    unknown) uses the Edge placeholder and the returned estimate has
+    ``fallback=True`` / ``measured=False`` (a warning is logged).
     An explicit ``wpm`` / ``chars_per_sec`` still wins over both.
     Words-based figure is primary: ``words ÷ (WPM / 60)``. Chars/sec
     is the cross-check: ``chars ÷ CHARS_PER_SEC``. If the two disagree
@@ -345,12 +465,24 @@ def estimate_seconds(
     figure wins and the disagreement is logged (and flagged on the
     returned estimate so the planner can report it).
     """
+    cal_set, fallback = resolve_provider(provider)
+    if fallback:
+        logger.warning(
+            "No TTS calibration constants for provider %r — using the "
+            "UNMEASURED Edge placeholder.",
+            provider,
+        )
+    cal = get_all_calibrations()[cal_set]
+    set_measured = bool(cal["measured"]) and not fallback
     if wpm is None:
-        wpm = KOKORO_WPM_MEDIAN if provider == "kokoro" else WPM_MEDIAN
+        wpm = cal["wpm_median"]
+    else:
+        set_measured = False
     if chars_per_sec is None:
-        cps = KOKORO_CHARS_PER_SEC if provider == "kokoro" else CHARS_PER_SEC
+        cps = cal["chars_per_sec"]
     else:
         cps = chars_per_sec
+        set_measured = False
     words = count_words(text)
     chars = len(text or "")
     words_seconds = words / (wpm / 60.0) if wpm > 0 else 0.0
@@ -380,4 +512,7 @@ def estimate_seconds(
         seconds=round(words_seconds, 3),
         disagreement_pct=round(disagreement, 2),
         cross_check_failed=failed,
+        calibration_set=cal_set,
+        measured=set_measured,
+        fallback=fallback,
     )

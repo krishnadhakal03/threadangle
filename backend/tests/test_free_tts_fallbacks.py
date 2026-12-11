@@ -87,3 +87,61 @@ def test_silent_fallback_is_explicit_when_free_tts_fails(monkeypatch):
     assert result.provider == "silent"
     assert result.audio_file == ""
     assert "silent fallback selected" in (result.warning or "")
+
+
+# ── #163: size validated right after synthesis ──────────────────────────────
+
+def _fake_pyttsx3(monkeypatch, write_bytes: int):
+    class Engine:
+        def setProperty(self, *a):
+            pass
+
+        def save_to_file(self, text, path):
+            self.path = path
+
+        def runAndWait(self):
+            Path(self.path).write_bytes(b"0" * write_bytes)
+
+    mod = ModuleType("pyttsx3")
+    mod.init = lambda: Engine()
+    monkeypatch.setitem(sys.modules, "pyttsx3", mod)
+
+
+def test_pyttsx3_zero_byte_output_is_failure_not_success(monkeypatch, capsys):
+    from routes.voice_gen import VoiceGenRequest, generate_voice
+
+    monkeypatch.setitem(sys.modules, "gtts", None)
+    monkeypatch.setitem(sys.modules, "edge_tts", None)
+    _fake_pyttsx3(monkeypatch, 0)
+    with pytest.raises(HTTPException) as exc:
+        generate_voice(VoiceGenRequest(text="zero bytes", force_free=True))
+    assert "pyttsx3" in str(exc.value.detail)
+    assert "0 bytes" in str(exc.value.detail)
+    assert "audio saved" not in capsys.readouterr().out.split("pyttsx3 failed")[0].split("pyttsx3")[-1]
+    # The bad file is removed so it can never be served as a cache hit.
+    assert not list(Path("assets/voice_cache").glob("voice_pyttsx3_*"))
+
+
+def test_zero_byte_pyttsx3_with_allow_silent_is_silent_not_pyttsx3(monkeypatch):
+    from routes.voice_gen import VoiceGenRequest, generate_voice
+
+    monkeypatch.setitem(sys.modules, "gtts", None)
+    monkeypatch.setitem(sys.modules, "edge_tts", None)
+    _fake_pyttsx3(monkeypatch, 0)
+    result = generate_voice(
+        VoiceGenRequest(text="zero bytes", force_free=True, allow_silent=True)
+    )
+    assert result.provider == "silent"
+
+
+def test_size_validated_before_postprocess(monkeypatch):
+    import routes.voice_gen as vg
+
+    order = []
+    monkeypatch.setattr(vg, "_post_process_voice", lambda p: order.append("post"))
+    monkeypatch.setitem(sys.modules, "gtts", None)
+    monkeypatch.setitem(sys.modules, "edge_tts", None)
+    _fake_pyttsx3(monkeypatch, 0)
+    with pytest.raises(HTTPException):
+        vg.generate_voice(vg.VoiceGenRequest(text="zero bytes", force_free=True))
+    assert order == []  # post-process never ran on a 0-byte file

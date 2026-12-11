@@ -323,8 +323,12 @@ def test_render_success_writes_qa_report(scratch_db, tmp_path):
             "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8",
         ]
         assert sorted(c["id"] for c in report["creative"]) == [
-            "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8",
+            "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9",
         ]
+        # #144: C9 is present because the render writes a sibling thumbnail,
+        # but it is skipped — the render thumbnail is portrait (1080x1920),
+        # so the 16:9 Shorts-shelf crop does not apply.
+        assert [c for c in report["creative"] if c["id"] == "C9"][0]["status"] == "skipped"
         failed = [c for c in report["technical"] if c["status"] == "fail"]
         assert failed == [], failed
         assert report["export_blocked"] is False

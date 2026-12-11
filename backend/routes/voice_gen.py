@@ -81,12 +81,15 @@ class VoiceGenRequest(BaseModel):
     force_free: bool = False  # True = skip ElevenLabs, use free fallbacks regardless of API key
     allow_silent: bool = False
     kokoro_voice: Optional[str] = None  # Gate 7: per-scene Kokoro voice (af_heart / am_adam / af_bella); None = KOKORO_VOICE env or af_heart
+    edge_voice: Optional[str] = None  # #152: Edge voice override (voice preset); None = EDGE_TTS_VOICE env default
+    edge_rate: Optional[str] = None  # #152: Edge rate, e.g. "+8%"; None = Edge default pace
 
 class VoiceGenResponse(BaseModel):
     audio_url: str
     audio_file: str
     provider: str
     warning: Optional[str] = None
+    voice: Optional[str] = None  # actual voice delivered; None when the provider has no selectable voice
 
 def _safe_voice(voice: str) -> str:
     """Voice name safe for a cache filename (letters/digits/_/- only)."""
@@ -101,6 +104,45 @@ def _cache_hit(path: str) -> bool:
     never read back). A hit returns the file without re-synthesizing.
     """
     return os.path.exists(path) and os.path.getsize(path) >= 1000
+
+
+def _wait_for_audio_file(path: str, timeout: float = 3.0) -> None:
+    """Wait until ``path`` exists, is non-stub, and its size is stable.
+
+    pyttsx3's espeak driver returns from ``runAndWait()`` BEFORE the
+    WAV is flushed (measured ~0.1s late on the VM, #148), so an
+    immediate size check saw a missing/0-byte file and the provider
+    failed spuriously. Returns on timeout too — ``_require_audio``
+    then reports the genuine failure."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    last = -1
+    while time.monotonic() < deadline:
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if size >= 1000 and size == last:
+            return
+        last = size
+        time.sleep(0.1)
+
+
+def _require_audio(path: str, provider: str) -> int:
+    """Validate synthesized audio size IMMEDIATELY after synthesis —
+    before post-processing and before any "saved" log (#163). A
+    missing/stub file (e.g. pyttsx3 writing 0 bytes) is a failure that
+    names the provider and byte count; the bad file is removed so it
+    can never be served as a cache hit. Returns the size on success."""
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    if size < 1000:
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"{provider} produced missing or too-small audio ({size} bytes)"
+        )
+    return size
 
 
 @router.get("/voice/test")
@@ -168,6 +210,7 @@ def generate_voice(req: VoiceGenRequest):
                 audio_url=f"/static/voice_cache/{el_filename}",
                 audio_file=el_file_path,
                 provider="elevenlabs",
+                voice=req.voice_id,
             )
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{req.voice_id}"
         headers = {
@@ -206,7 +249,8 @@ def generate_voice(req: VoiceGenRequest):
                 return VoiceGenResponse(
                     audio_url=f"/static/voice_cache/{el_filename}",
                     audio_file=el_file_path,
-                    provider="elevenlabs"
+                    provider="elevenlabs",
+                    voice=req.voice_id,
                 )
             else:
                 print(f"[TTS] ElevenLabs non-200 response: HTTP {response.status_code} — {response.text[:200]}")
@@ -238,21 +282,18 @@ def generate_voice(req: VoiceGenRequest):
                     audio_url=f"/static/voice_cache/{kokoro_filename}",
                     audio_file=kokoro_file_path,
                     provider="kokoro",
+                    voice=kokoro_voice_name,
                 )
             synthesize_kokoro(req.text, kokoro_file_path, voice=kokoro_voice_name)
+            _require_audio(kokoro_file_path, "Kokoro")
             _post_process_voice(kokoro_file_path)
-            size = (
-                os.path.getsize(kokoro_file_path)
-                if os.path.exists(kokoro_file_path)
-                else 0
-            )
-            if not os.path.exists(kokoro_file_path) or size < 1000:
-                raise Exception("Kokoro audio file missing or too small")
+            size = os.path.getsize(kokoro_file_path)
             print(f"[TTS] Kokoro audio saved: {kokoro_file_path} ({size} bytes)")
             return VoiceGenResponse(
                 audio_url=f"/static/voice_cache/{kokoro_filename}",
                 audio_file=kokoro_file_path,
                 provider="kokoro",
+                voice=kokoro_voice_name,
             )
     except Exception as e:
         fallback_errors.append(f"Kokoro failed: {e}")
@@ -268,8 +309,13 @@ def generate_voice(req: VoiceGenRequest):
     if req.force_free:
         print("[TTS] force_free=True - using free TTS fallbacks (no ElevenLabs credits consumed)")
     # --- Edge TTS: best free voice, no API key needed ---
-    edge_voice = os.getenv("EDGE_TTS_VOICE", "en-US-GuyNeural")
-    edge_filename = f"voice_edge_tts_{_safe_voice(edge_voice)}_{text_hash}.wav"
+    edge_voice = req.edge_voice or os.getenv("EDGE_TTS_VOICE", "en-US-GuyNeural")
+    # Rate changes the audio, so it is part of the cache key — only when
+    # set, so pre-#152 cache files (no rate) still hit.
+    edge_rate_tag = f"_r{_safe_voice(req.edge_rate)}" if req.edge_rate else ""
+    edge_filename = (
+        f"voice_edge_tts_{_safe_voice(edge_voice)}{edge_rate_tag}_{text_hash}.wav"
+    )
     edge_file_path = os.path.join(out_dir, edge_filename)
     if _cache_hit(edge_file_path):
         print(f"[TTS] Edge TTS cache hit: {edge_file_path}")
@@ -277,11 +323,16 @@ def generate_voice(req: VoiceGenRequest):
             audio_url=f"/static/voice_cache/{edge_filename}",
             audio_file=edge_file_path,
             provider="edge_tts",
+            voice=edge_voice,
         )
     try:
         from utils.edge_tts import generate_edge_tts_sync
         edge_mp3_path = os.path.join(out_dir, f"voice_edge_{text_hash}.mp3")
-        generate_edge_tts_sync(req.text, edge_mp3_path)
+        # rate only when set, so the no-preset call shape is unchanged
+        edge_kwargs = {"rate": req.edge_rate} if req.edge_rate else {}
+        generate_edge_tts_sync(
+            req.text, edge_mp3_path, voice=edge_voice, **edge_kwargs
+        )
         subprocess.run(
             ["ffmpeg", "-y", "-i", edge_mp3_path, edge_file_path],
             check=True,
@@ -289,15 +340,15 @@ def generate_voice(req: VoiceGenRequest):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        _require_audio(edge_file_path, "Edge TTS")
         _post_process_voice(edge_file_path)
-        size = os.path.getsize(edge_file_path) if os.path.exists(edge_file_path) else 0
-        if not os.path.exists(edge_file_path) or size < 1000:
-            raise Exception("Edge TTS audio file missing or too small")
+        size = os.path.getsize(edge_file_path)
         print(f"[TTS] Edge TTS audio saved: {edge_file_path} ({size} bytes)")
         return VoiceGenResponse(
             audio_url=f"/static/voice_cache/{edge_filename}",
             audio_file=edge_file_path,
             provider="edge_tts",
+            voice=edge_voice,
         )
     except Exception as e:
         fallback_errors.append(f"Edge TTS failed: {e}")
@@ -333,10 +384,9 @@ def generate_voice(req: VoiceGenRequest):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        _require_audio(gtts_file_path, "gTTS")
         _post_process_voice(gtts_file_path)
-        size = os.path.getsize(gtts_file_path) if os.path.exists(gtts_file_path) else 0
-        if not os.path.exists(gtts_file_path) or size < 1000:
-            raise Exception("gTTS audio file missing or too small")
+        size = os.path.getsize(gtts_file_path)
         print(f"[TTS] gTTS audio saved: {gtts_file_path} ({size} bytes)")
         return VoiceGenResponse(
             audio_url=f"/static/voice_cache/{gtts_filename}",
@@ -379,11 +429,11 @@ def generate_voice(req: VoiceGenRequest):
         engine.setProperty('rate', 180)
         engine.save_to_file(req.text, pyttsx3_file_path)
         engine.runAndWait()
+        _wait_for_audio_file(pyttsx3_file_path)
+        _require_audio(pyttsx3_file_path, "pyttsx3")
         _post_process_voice(pyttsx3_file_path)
-        size = os.path.getsize(pyttsx3_file_path) if os.path.exists(pyttsx3_file_path) else 0
+        size = os.path.getsize(pyttsx3_file_path)
         print(f"[TTS] pyttsx3 audio saved: {pyttsx3_file_path} ({size} bytes)")
-        if not os.path.exists(pyttsx3_file_path) or size < 1000:
-            raise Exception("pyttsx3 audio file missing or too small")
         return VoiceGenResponse(
             audio_url=f"/static/voice_cache/{pyttsx3_filename}",
             audio_file=pyttsx3_file_path,

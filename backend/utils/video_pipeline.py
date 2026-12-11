@@ -1,4 +1,5 @@
 
+import contextlib
 import os
 import re
 import uuid
@@ -3545,7 +3546,10 @@ def render_thumbnail(video_path: str, title_text: str, output_path: str = None) 
         img.save(output_path, "JPEG", quality=90)
         return output_path
 
-    # Font selection — Impact > Arial Black > Arial Bold (Windows paths)
+    # Font selection — Impact > Arial Black > Arial Bold (Windows),
+    # then Linux bold faces (the VM has no Windows fonts; without
+    # these the overlay fell back to Pillow's tiny default bitmap
+    # font and the thumbnail text was unreadable — issue #145).
     font_size = max(44, width // 10)
     font = None
     for fp in [
@@ -3553,6 +3557,10 @@ def render_thumbnail(video_path: str, title_text: str, output_path: str = None) 
         "C:/Windows/Fonts/ariblk.ttf",
         "C:/Windows/Fonts/arialbd.ttf",
         "C:/Windows/Fonts/verdanab.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-ExtraBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     ]:
         if os.path.exists(fp):
             try:
@@ -3670,17 +3678,58 @@ def _timed_assemble(fn):
         from utils.render_stages import record_stage_timing
 
         started = _time_mod.perf_counter()
+        failure = None
         try:
             return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 — recorded, then re-raised
+            failure = f"FAILED: {type(exc).__name__}: {exc}"[:200]
+            raise
         finally:
             record_stage_timing(
                 kwargs.get("stage_db_path"),
                 job_id=job_id,
                 stage="assemble",
                 started_at=started,
+                detail=failure,
             )
 
     return wrapper
+
+
+@contextlib.contextmanager
+def _child_stage(job_id, db_path, stage, detail=None):
+    """Record an ``assemble.*`` child stage row (only when job_id is set).
+
+    Yields a dict; set ``holder["detail"]`` inside the block to
+    refine the detail. Children sit INSIDE the ``assemble`` total row
+    (readers must not sum them with it). Never raises from recording
+    and never alters the wrapped block's outcome.
+    """
+    holder = {"detail": detail}
+    started = _time_mod.perf_counter()
+    failure = None
+    try:
+        yield holder
+    except Exception as exc:  # noqa: BLE001 — recorded, then re-raised
+        failure = f"FAILED: {type(exc).__name__}: {exc}"[:200]
+        raise
+    finally:
+        if job_id is not None:
+            try:
+                from utils.render_stages import record_stage_timing
+
+                note = holder.get("detail")
+                if failure:
+                    note = failure + (f" | {note}" if note else "")
+                record_stage_timing(
+                    db_path,
+                    job_id=job_id,
+                    stage=stage,
+                    started_at=started,
+                    detail=note,
+                )
+            except Exception:  # noqa: BLE001 — instrumentation only
+                pass
 
 
 @_timed_assemble
@@ -3716,7 +3765,9 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
         raise RuntimeError("Failed to assemble video: no valid source clips.")
 
     caption_info: dict = {}
-    _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
+    with _child_stage(job_id, stage_db_path, "assemble.captions") as _st:
+        _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
+        _st["detail"] = f"timing_source={caption_info.get('timing_source')}"
 
     cmd: list[str] = ["ffmpeg", "-y"]
     filter_parts: list[str] = []
@@ -3734,10 +3785,14 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
     concat_inputs = "".join(f"[v{i}]" for i in range(len(valid)))
     filter_parts.append(f"{concat_inputs}concat=n={len(valid)}:v=1:a=0[vcat]")
     filter_parts.append(f"[vcat]{_subtitle_filter(ass_path)}[vout]")
+    # All -i inputs must precede output options (-filter_complex/-map), so the
+    # audio input goes right after the scene clips.
+    has_audio = bool(audio_path and Path(audio_path).exists())
+    if has_audio:
+        cmd += ["-i", str(audio_path)]
     cmd += ["-filter_complex", ";".join(filter_parts), "-map", "[vout]"]
-
-    if audio_path and Path(audio_path).exists():
-        cmd += ["-i", str(audio_path), "-map", f"{len(valid)}:a",
+    if has_audio:
+        cmd += ["-map", f"{len(valid)}:a",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-shortest"]
     crf = os.getenv("VIDEO_FFMPEG_CRF", "21")
     # Phase 3, Gate 4: encoder via get_encoder() (NVENC where usable,
@@ -3751,13 +3806,22 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
 
     print(f"[VIDEO] ffmpeg fast-path ({codec}): {len(valid)} scenes -> {final_path}")
     try:
-        subprocess.run(cmd, check=True, timeout=900,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # One ffmpeg pass does scale/crop/concat/caption-burn/audio-mux/
+        # encode, so the audio mix cannot be timed separately.
+        with _child_stage(
+            job_id, stage_db_path, "assemble.stitch_encode",
+            f"codec={codec} scenes={len(valid)} audio_mux=inside",
+        ):
+            subprocess.run(cmd, check=True, timeout=900,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, errors="replace")
     except subprocess.CalledProcessError as exc:
+        stderr_tail = "\n".join((exc.stderr or "").strip().splitlines()[-20:])
+        detail = f"{exc}\nffmpeg stderr (last 20 lines):\n{stderr_tail}"
         allow_no_captions = os.getenv("ALLOW_RENDER_WITHOUT_CAPTIONS", "0") == "1"
         if not allow_no_captions:
-            raise RuntimeError(f"ffmpeg assembly failed (refusing to render without captions): {exc}")
-        raise
+            raise RuntimeError(f"ffmpeg assembly failed (refusing to render without captions): {detail}") from exc
+        raise RuntimeError(f"ffmpeg assembly failed: {detail}") from exc
 
     # Portrait thumbnail from the first source clip (no burned-caption artifacts)
     thumbnail_path = str(final_path).replace(".mp4", ".jpg")
@@ -3765,12 +3829,13 @@ def assemble_video_ffmpeg(scenes: List[ScenePlan], run_id: str, fps: int = 30, a
         first_src = valid[0][0]
         t = min(max(0.0, _ffprobe_duration(first_src) * 0.35),
                 max(0.0, _ffprobe_duration(first_src) - 0.1))
-        subprocess.run(
-            ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", first_src,
-             "-frames:v", "1", "-s", "1080x1920", "-q:v", "3", thumbnail_path],
-            check=True, timeout=60,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        with _child_stage(job_id, stage_db_path, "assemble.thumbnail"):
+            subprocess.run(
+                ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", first_src,
+                 "-frames:v", "1", "-s", "1080x1920", "-q:v", "3", thumbnail_path],
+                check=True, timeout=60,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         print(f"[THUMBNAIL] Saved portrait thumbnail (1080x1920): {thumbnail_path}")
     except Exception as e:
         print(f"[THUMBNAIL] Failed to generate thumbnail: {e}")
@@ -3891,7 +3956,9 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
         raise RuntimeError(f"Failed to assemble video: no valid source clips. Invalid clips: {invalid_clips}")
 
     caption_info: dict = {}
-    _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
+    with _child_stage(job_id, stage_db_path, "assemble.captions") as _st:
+        _write_ass(scenes, ass_path, audio_path=audio_path, caption_style=caption_style, timing_info=caption_info)
+        _st["detail"] = f"timing_source={caption_info.get('timing_source')}"
 
     # Use stronger encoding profile when dark scenes dominate to reduce muddy compression.
     dark_scene_count = 0
@@ -3928,53 +3995,54 @@ def _assemble_video_moviepy(scenes: List[ScenePlan], run_id: str, fps: int = 30,
         except Exception as e:
             ffmpeg_error = f"Audio merge failed: {e}"
             print(f"[AUDIO] Audio merge failed: {e}")
-    try:
-        final.write_videofile(
-            str(final_path),
-            codec="libx264",
-            bitrate=chosen_bitrate,
-            audio=True if audio_path and Path(audio_path).exists() else False,
-            audio_codec="aac",
-            audio_bitrate="192k",
-            audio_fps=44100,
-            temp_audiofile=temp_audiofile,
-            remove_temp=True,
-            fps=render_fps,
-            threads=max(2, os.cpu_count() or 4),
-            ffmpeg_params=[
-                "-preset", "veryfast",
-                "-crf", chosen_crf,
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                "-vf", _subtitle_filter(ass_path),
-            ],
-            logger=None,
-        )
-    except Exception as exc:
-        ffmpeg_error = str(exc)
-        allow_no_captions = os.getenv("ALLOW_RENDER_WITHOUT_CAPTIONS", "0") == "1"
-        if not allow_no_captions:
-            raise RuntimeError(f"Subtitle burn failed (refusing to render without captions): {ffmpeg_error}")
-        final.write_videofile(
-            str(final_path),
-            codec="libx264",
-            bitrate=chosen_bitrate,
-            audio=True if audio_path and Path(audio_path).exists() else False,
-            audio_codec="aac",
-            audio_bitrate="192k",
-            audio_fps=44100,
-            temp_audiofile=temp_audiofile,
-            remove_temp=True,
-            fps=render_fps,
-            threads=max(2, os.cpu_count() or 4),
-            ffmpeg_params=[
-                "-preset", "veryfast",
-                "-crf", chosen_crf,
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-            ],
-            logger=None,
-        )
+    with _child_stage(job_id, stage_db_path, "assemble.stitch_encode", "assembler=moviepy"):
+        try:
+            final.write_videofile(
+                str(final_path),
+                codec="libx264",
+                bitrate=chosen_bitrate,
+                audio=True if audio_path and Path(audio_path).exists() else False,
+                audio_codec="aac",
+                audio_bitrate="192k",
+                audio_fps=44100,
+                temp_audiofile=temp_audiofile,
+                remove_temp=True,
+                fps=render_fps,
+                threads=max(2, os.cpu_count() or 4),
+                ffmpeg_params=[
+                    "-preset", "veryfast",
+                    "-crf", chosen_crf,
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-vf", _subtitle_filter(ass_path),
+                ],
+                logger=None,
+            )
+        except Exception as exc:
+            ffmpeg_error = str(exc)
+            allow_no_captions = os.getenv("ALLOW_RENDER_WITHOUT_CAPTIONS", "0") == "1"
+            if not allow_no_captions:
+                raise RuntimeError(f"Subtitle burn failed (refusing to render without captions): {ffmpeg_error}")
+            final.write_videofile(
+                str(final_path),
+                codec="libx264",
+                bitrate=chosen_bitrate,
+                audio=True if audio_path and Path(audio_path).exists() else False,
+                audio_codec="aac",
+                audio_bitrate="192k",
+                audio_fps=44100,
+                temp_audiofile=temp_audiofile,
+                remove_temp=True,
+                fps=render_fps,
+                threads=max(2, os.cpu_count() or 4),
+                ffmpeg_params=[
+                    "-preset", "veryfast",
+                    "-crf", chosen_crf,
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                ],
+                logger=None,
+            )
     # --- Generate thumbnail from first source clip when possible (avoid burned caption artifacts) ---
     thumbnail_path = str(final_path).replace('.mp4', '.jpg')
     try:

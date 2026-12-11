@@ -24,6 +24,13 @@ from the WAV header (``local_tts.measure_wav_duration_seconds``),
 not ffprobe; the Edge run still uses ffprobe on MP3s. Run it on
 the laptop, after the blind comparison's model is installed.
 
+``--provider pyttsx3`` (#148) synthesizes through the production
+pyttsx3 fallback path (rate 180, default voice, ``_post_process_voice``)
+and times the post-processed WAV header; rewrites only the PYTTSX3
+block. Edge/Kokoro stay UNMEASURED: Edge is gated on the user's network
+approval for speech.platform.bing.com, Kokoro on installing
+kokoro+torch and the ~327MB model.
+
 VM result, 2026-12-02 — edge-tts UNREACHABLE from this VM (three
 attempts, all against speech.platform.bing.com:443):
   1. proxy env vars UNSET: aiohttp ``ClientConnectorSSLError``
@@ -61,7 +68,9 @@ from utils.tts_calibration import (  # noqa: E402
     CORPUS_SHA,
     compute_calibration,
     get_calibration,
+    get_gtts_calibration,
     get_kokoro_calibration,
+    get_pyttsx3_calibration,
     measure_mp3_duration_seconds,
 )
 
@@ -106,7 +115,7 @@ def write_constants(result) -> None:
         )
     new_block = _render_constants_block(result)
     CONSTANTS_PATH.write_text(
-        text[: match.start("body")] + new_block + "\n" + text[match.start("end"):],
+        text[: match.start()] + new_block + "\n" + text[match.start("end"):],
         encoding="utf-8",
     )
 
@@ -157,9 +166,132 @@ def write_kokoro_constants(result) -> None:
         )
     new_block = _render_kokoro_constants_block(result)
     CONSTANTS_PATH.write_text(
-        text[: match.start("body")] + new_block + "\n" + text[match.start("end"):],
+        text[: match.start()] + new_block + "\n" + text[match.start("end"):],
         encoding="utf-8",
     )
+
+
+_GTTS_BLOCK_RE = re.compile(
+    r"(?P<start># BEGIN GTTS GENERATED CONSTANTS.*?)\n"
+    r"(?P<body>.*?)"
+    r"(?P<end># END GTTS GENERATED CONSTANTS)",
+    re.DOTALL,
+)
+
+
+def _render_gtts_constants_block(result) -> str:
+    """Generated gTTS block; ``result.edge_tts_version`` carries the
+    gtts package version here (rendered as ``GTTS_VERSION``)."""
+    lines = [
+        "# BEGIN GTTS GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py --provider gtts",
+        "# (never by the Edge or Kokoro runs). Never edit by hand.",
+        f"GTTS_WPM_MEDIAN: float = {result.wpm_median:.2f}",
+        f"GTTS_CHARS_PER_SEC: float = {result.chars_per_sec:.2f}",
+        f'GTTS_VOICE: str = "{result.voice}"',
+        f'GTTS_MEASURED_AT: str | None = "{result.measured_at}"',
+        f'GTTS_VERSION: str | None = "{result.edge_tts_version}"',
+        f"GTTS_WORST_RESIDUAL_PCT: float | None = {result.worst_residual_pct:.2f}",
+        "GTTS_MEASURED: bool = True",
+        f'GTTS_PROVENANCE: str = "MEASURED {result.measured_at} voice '
+        f'{result.voice} gtts {result.edge_tts_version} corpus '
+        f'{CORPUS_SHA[:12]}"',
+    ]
+    return "\n".join(lines)
+
+
+def write_gtts_constants(result) -> None:
+    """Rewrite ONLY the gTTS generated constants block."""
+    text = CONSTANTS_PATH.read_text(encoding="utf-8")
+    match = _GTTS_BLOCK_RE.search(text)
+    if not match:
+        raise RuntimeError(
+            f"gTTS generated-constants markers not found in {CONSTANTS_PATH} "
+            "— refusing to rewrite the file."
+        )
+    new_block = _render_gtts_constants_block(result)
+    CONSTANTS_PATH.write_text(
+        text[: match.start()] + new_block + "\n" + text[match.start("end"):],
+        encoding="utf-8",
+    )
+
+
+_PYTTSX3_BLOCK_RE = re.compile(
+    r"(?P<start># BEGIN PYTTSX3 GENERATED CONSTANTS.*?)\n"
+    r"(?P<body>.*?)"
+    r"(?P<end># END PYTTSX3 GENERATED CONSTANTS)",
+    re.DOTALL,
+)
+
+#: Production pyttsx3 rate (routes/voice_gen.py: setProperty('rate', 180)).
+PYTTSX3_RATE = 180
+
+
+def _render_pyttsx3_constants_block(result) -> str:
+    """Generated pyttsx3 block; ``result.edge_tts_version`` carries the
+    pyttsx3 package version (rendered as ``PYTTSX3_VERSION``)."""
+    lines = [
+        "# BEGIN PYTTSX3 GENERATED CONSTANTS — rewritten by scripts/calibrate_tts.py --provider pyttsx3",
+        "# (never by the other provider runs). Never edit by hand.",
+        f"PYTTSX3_WPM_MEDIAN: float = {result.wpm_median:.2f}",
+        f"PYTTSX3_CHARS_PER_SEC: float = {result.chars_per_sec:.2f}",
+        f'PYTTSX3_VOICE: str = "{result.voice}"',
+        f'PYTTSX3_MEASURED_AT: str | None = "{result.measured_at}"',
+        f'PYTTSX3_VERSION: str | None = "{result.edge_tts_version}"',
+        f"PYTTSX3_WORST_RESIDUAL_PCT: float | None = {result.worst_residual_pct:.2f}",
+        "PYTTSX3_MEASURED: bool = True",
+        f'PYTTSX3_PROVENANCE: str = "MEASURED {result.measured_at} voice '
+        f'{result.voice} pyttsx3 {result.edge_tts_version} corpus '
+        f'{CORPUS_SHA[:12]}"',
+    ]
+    return "\n".join(lines)
+
+
+def write_pyttsx3_constants(result) -> None:
+    """Rewrite ONLY the pyttsx3 generated constants block."""
+    text = CONSTANTS_PATH.read_text(encoding="utf-8")
+    match = _PYTTSX3_BLOCK_RE.search(text)
+    if not match:
+        raise RuntimeError(
+            f"pyttsx3 generated-constants markers not found in {CONSTANTS_PATH} "
+            "— refusing to rewrite the file."
+        )
+    new_block = _render_pyttsx3_constants_block(result)
+    CONSTANTS_PATH.write_text(
+        text[: match.start()] + new_block + "\n" + text[match.start("end"):],
+        encoding="utf-8",
+    )
+
+
+def _synthesize_pyttsx3_production(sentence: str, out_path: Path) -> None:
+    """Same path as routes/voice_gen.py's pyttsx3 fallback: default
+    voice, rate 180, save_to_file → size check → _post_process_voice."""
+    import pyttsx3
+
+    from routes.voice_gen import (
+        _post_process_voice,
+        _require_audio,
+        _wait_for_audio_file,
+    )
+
+    engine = pyttsx3.init()
+    engine.setProperty("rate", PYTTSX3_RATE)
+    engine.save_to_file(sentence, str(out_path))
+    engine.runAndWait()
+    _wait_for_audio_file(str(out_path))
+    _require_audio(str(out_path), "pyttsx3")
+    _post_process_voice(str(out_path))
+
+
+def measure_wav_duration_seconds_local(path: str) -> float:
+    """WAV-header duration (stdlib ``wave``; no local_tts import so the
+    pyttsx3 run needs no kokoro/torch)."""
+    import wave
+
+    with wave.open(path, "rb") as wav:
+        frames, rate = wav.getnframes(), wav.getframerate()
+    if rate <= 0 or frames <= 0:
+        raise RuntimeError(f"no audio frames in {path}")
+    return frames / rate
 
 
 def run_calibration(
@@ -182,7 +314,15 @@ def run_calibration(
     writes the file itself.
     """
     is_kokoro = provider == "kokoro"
-    if is_kokoro:
+    is_gtts = provider == "gtts"
+    is_pyttsx3 = provider == "pyttsx3"
+    if is_pyttsx3:
+        voice = voice or "default"
+        provider_version = importlib.metadata.version("pyttsx3")
+    elif is_gtts:
+        voice = voice or "gtts-en"
+        provider_version = importlib.metadata.version("gtts")
+    elif is_kokoro:
         from utils.local_tts import (
             DEFAULT_VOICE as KOKORO_DEFAULT_VOICE,
         )
@@ -196,7 +336,7 @@ def run_calibration(
     else:
         voice = voice or os.getenv("EDGE_TTS_VOICE") or DEFAULT_VOICE
         provider_version = importlib.metadata.version("edge-tts")
-    suffix = ".wav" if is_kokoro else ".mp3"
+    suffix = ".wav" if (is_kokoro or is_pyttsx3) else ".mp3"
     tmp = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="tts_calib_"))
     tmp.mkdir(parents=True, exist_ok=True)
 
@@ -207,6 +347,14 @@ def run_calibration(
         if is_kokoro:
             synthesize_kokoro(sentence, str(out_path), voice=voice)
             duration = measure_wav_duration_seconds(str(out_path))
+        elif is_pyttsx3:
+            _synthesize_pyttsx3_production(sentence, out_path)
+            duration = measure_wav_duration_seconds_local(str(out_path))
+        elif is_gtts:
+            from gtts import gTTS
+
+            gTTS(text=sentence, lang="en").save(str(out_path))
+            duration = measure_mp3_duration_seconds(str(out_path))
         else:
             generate_edge_tts_sync(sentence, str(out_path), voice=voice)
             duration = measure_mp3_duration_seconds(str(out_path))
@@ -243,9 +391,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--provider",
         default="edge",
-        choices=["edge", "kokoro"],
+        choices=["edge", "kokoro", "gtts", "pyttsx3"],
         help="Voice to measure: edge (default) or kokoro (Gate 7; "
-        "rewrites only the Kokoro constants block)",
+        "rewrites only the Kokoro constants block) or gtts (#163; "
+        "rewrites only the gTTS constants block)",
     )
     parser.add_argument(
         "--voice",
@@ -266,7 +415,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     is_kokoro = args.provider == "kokoro"
-    old = get_kokoro_calibration() if is_kokoro else get_calibration()
+    is_gtts = args.provider == "gtts"
+    is_pyttsx3 = args.provider == "pyttsx3"
+    old = (
+        get_pyttsx3_calibration()
+        if is_pyttsx3
+        else get_gtts_calibration()
+        if is_gtts
+        else get_kokoro_calibration() if is_kokoro else get_calibration()
+    )
     print("Old constants:")
     print(f"  measured={old['measured']} provenance={old['provenance']}")
     print(f"  WPM_MEDIAN={old['wpm_median']} CHARS_PER_SEC={old['chars_per_sec']}")
@@ -282,7 +439,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CALIBRATION FAILED — constants unchanged: {exc}", file=sys.stderr)
         return 1
 
-    if is_kokoro:
+    if is_pyttsx3:
+        write_pyttsx3_constants(result)
+    elif is_gtts:
+        write_gtts_constants(result)
+    elif is_kokoro:
         write_kokoro_constants(result)
     else:
         write_constants(result)

@@ -76,6 +76,20 @@ EXPECTED_HEIGHT = 1920
 # beforehand by normalize_output_duration(); this tolerance only
 # catches a render that is seconds off plan.
 DEFAULT_DURATION_TOLERANCE_S = 1.5
+# Proportional share of the planned duration (#163): provider pace
+# differs a few percent from the calibrated rate (gTTS ~7% slower), so a
+# flat 1.5s trips on ~30s plans. Matches the calibration module's ±10%
+# live standard. Caption sync uses real Whisper word timings, so total
+# drift at this scale is not a sync defect; gross mismatch still fails.
+DURATION_TOLERANCE_FRACTION = 0.10
+
+
+def duration_tolerance_s(planned_s: float | None) -> float:
+    """Single shared T2 / validate_output tolerance:
+    ``max(1.5s, 10% of planned)``."""
+    planned = float(planned_s or 0.0)
+    return max(DEFAULT_DURATION_TOLERANCE_S, DURATION_TOLERANCE_FRACTION * planned)
+
 # Largest drift normalize_output_duration will trim/pad away. Anything
 # larger is left untouched so validate_output can fail it visibly.
 # Same bar as the validation tolerance above: one number, ±1.5s.
@@ -189,14 +203,14 @@ def validate_output(
     path: str | Path,
     expected_duration_s: float | None = None,
     *,
-    tolerance_s: float = DEFAULT_DURATION_TOLERANCE_S,
+    tolerance_s: float | None = None,
 ) -> dict:
     """Validate an assembled MP4 before it may be marked complete.
 
     Checks (ffprobe): the file exists and is readable, the video
     stream is exactly 1080x1920, an audio stream is present, and —
     when ``expected_duration_s`` is given — the duration is within
-    ``tolerance_s`` (default ±1.5s) of planned.
+    ``tolerance_s`` of planned (default ``max(1.5s, 10% of planned)``).
 
     Returns ``{"ok": bool, "reason": str, "details": dict}`` where
     ``reason`` is ``"ok"`` on pass and names the failure otherwise
@@ -262,6 +276,9 @@ def validate_output(
     details["duration_s"] = duration
     if expected_duration_s is not None and float(expected_duration_s) > 0:
         expected = float(expected_duration_s)
+        if tolerance_s is None:
+            tolerance_s = duration_tolerance_s(expected)
+        details["tolerance_s"] = float(tolerance_s)
         if abs(duration - expected) > float(tolerance_s):
             return {
                 "ok": False,

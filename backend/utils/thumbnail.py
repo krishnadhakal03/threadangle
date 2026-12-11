@@ -107,6 +107,92 @@ def generate_free_thumbnail(
     }
 
 
+def extract_video_frame(video_path: str, out_path: str, at_fraction: float = 0.35) -> str:
+    """Save one real frame of the video (same frame choice as render_thumbnail)."""
+    from moviepy.editor import VideoFileClip
+    from PIL import Image
+
+    clip = VideoFileClip(str(video_path))
+    try:
+        t = min(max(0.0, clip.duration * at_fraction), max(0.0, clip.duration - 0.1))
+        Image.fromarray(clip.get_frame(t)).save(out_path, "JPEG", quality=92)
+    finally:
+        clip.close()
+    return out_path
+
+
+def compose_safezone_thumbnail(
+    frame: str | Path,
+    text: str,
+    out_path: str | Path,
+) -> str:
+    """Real-frame, Shorts-safe 1280x720 thumbnail (issue #144 default).
+
+    Center-crops a REAL video frame to 16:9, dims it, and stacks the words
+    of ``text`` (the video's own topic/hook) inside the center 400px band
+    with 90px top/bottom clearance, on a dark panel for legibility.
+    """
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+    from utils.thumbnail_safezone import BAND_X0, BAND_X1, CLEAR_Y, THUMB_H, THUMB_W
+
+    im = Image.open(frame).convert("RGB")
+    w, h = im.size
+    target_h = min(h, int(w * 9 / 16))
+    top = (h - target_h) // 2
+    im = im.crop((0, top, w, top + target_h)).resize((THUMB_W, THUMB_H), Image.LANCZOS)
+    im = ImageEnhance.Brightness(im).enhance(0.78)
+
+    def font(size: int):
+        for path in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+            "C:/Windows/Fonts/impact.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+        ):
+            if Path(path).exists():
+                return ImageFont.truetype(path, size)
+        return ImageFont.load_default()
+
+    words = (text or "").upper().split()[:6] or ["WATCH", "THIS"]
+    # Stack: one word per line, headline lines in yellow, trailing line(s) white.
+    lines = words if len(words) <= 3 else [" ".join(words[:2]), " ".join(words[2:4]), " ".join(words[4:])]
+    lines = [ln for ln in lines if ln]
+
+    inner_w = (BAND_X1 - BAND_X0) - 60       # text stays well inside the band
+    max_h = (THUMB_H - 2 * CLEAR_Y) - 50     # and inside vertical clearance
+    size = 150
+    while size > 24:
+        fonts = [font(size)] * len(lines)
+        ws = [f.getlength(ln) for f, ln in zip(fonts, lines)]
+        total_h = int(size * 1.2 * len(lines))
+        if max(ws) <= inner_w and total_h <= max_h:
+            break
+        size -= 2
+    f = font(size)
+    line_h = int(size * 1.2)
+    total_h = line_h * len(lines)
+    y = (THUMB_H - total_h) // 2
+
+    d = ImageDraw.Draw(im, "RGBA")
+    d.rounded_rectangle(
+        [BAND_X0 - 4, CLEAR_Y + 4, BAND_X1 + 4 - 8, THUMB_H - CLEAR_Y - 4],
+        radius=26, fill=(0, 0, 0, 170),
+    )
+    for i, ln in enumerate(lines):
+        tw = f.getlength(ln)
+        x = THUMB_W / 2 - tw / 2
+        colour = (255, 210, 31) if i == 0 else (255, 255, 255)
+        for ox, oy in [(-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (3, 3), (-3, 3), (3, -3)]:
+            d.text((x + ox, y + oy), ln, font=f, fill=(0, 0, 0, 255))
+        d.text((x, y), ln, font=f, fill=colour)
+        y += line_h
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out_path, "JPEG", quality=92)
+    return str(out_path)
+
+
 def generate_thumbnail(topic: str, niche: str, model: str = "free") -> Dict[str, str]:
     """
     Thumbnail entry point. Default is the free Pillow composer (zero cost).

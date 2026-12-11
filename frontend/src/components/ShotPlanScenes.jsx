@@ -43,7 +43,7 @@ const estCostLabel = (scene) => {
   return null;
 };
 
-function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFallback, onUploadClip, onApproveUpload }) {
+function SceneCard({ scene, hookPending, isFirst, isLast, busy, onSave, onMove, onApproveFallback, onUploadClip, onApproveUpload }) {
   const [narration, setNarration] = useState(scene.narration_text || '');
   const [onScreen, setOnScreen] = useState(scene.on_screen_text || '');
   const [visual, setVisual] = useState(scene.visual_description || '');
@@ -110,7 +110,12 @@ function SceneCard({ scene, isFirst, isLast, busy, onSave, onMove, onApproveFall
 
   const statusCls = STATUS_STYLE[scene.asset_status] || STATUS_STYLE.unmatched;
   return (
-    <div className="rounded-xl border border-[#27272A] bg-[#161B22] p-4 space-y-3">
+    <div className={`rounded-xl border bg-[#161B22] p-4 space-y-3 ${hookPending ? 'border-amber-500/50' : 'border-[#27272A]'}`}>
+      {hookPending && (
+        <p className="text-xs font-semibold text-amber-300">
+          AI hook scene — Upload your AI hook clip here (use the uploader below, then approve the upload).
+        </p>
+      )}
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2">
           <span className="text-xs font-bold text-white bg-[#1F6FEB] rounded-md px-2 py-1">
@@ -443,6 +448,7 @@ export default function ShotPlanScenes({ shotPlanId, onPlanChange }) {
         <SceneCard
           key={scene.id}
           scene={scene}
+          hookPending={Boolean(plan.hook_status?.requested && !plan.hook_status?.satisfied && scene === scenes[0])}
           isFirst={scene === scenes[0]}
           isLast={scene === scenes[scenes.length - 1]}
           busy={busy}

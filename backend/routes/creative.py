@@ -75,6 +75,7 @@ from typing import Any
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Body,
     Depends,
     File,
     Form,
@@ -145,8 +146,14 @@ from utils.story_analyzer import (
     generate_dry_run_story,
     planned_cost_usd as story_planned_cost_usd,
 )
-from utils.tts_calibration import get_calibration
+from utils.tts_calibration import get_all_calibrations, get_calibration
 from utils.shot_plan_render import run_shot_plan_render
+from utils.voice_presets import list_voice_presets, resolve_voice_preset
+from utils.style_presets import (
+    DEFAULT_STYLE_PRESET,
+    list_style_presets,
+    resolve_style_preset,
+)
 from utils.caption_generator import (
     DEFAULT_CAPTION_STYLE,
     list_caption_styles,
@@ -531,8 +538,9 @@ async def get_tts_calibration(
 ):
     """Current TTS calibration constants + provenance, including the
     ``measured`` flag — the honesty marker for every duration estimate
-    the planner produces."""
-    return get_calibration()
+    the planner produces. Top-level fields are the Edge set (backward
+    compatible); ``providers`` carries every provider's set."""
+    return {**get_calibration(), "providers": get_all_calibrations()}
 
 
 def _remeasure_calibration(voice: str | None) -> dict:
@@ -847,6 +855,129 @@ def _parse_routing_options(payload: dict) -> tuple[float, Any]:
     return budget, set(hero_scenes)
 
 
+MAX_THUMBNAIL_TEXT_LENGTH = 80
+TTS_PROVIDERS = ("free", "elevenlabs")
+MOTION_ENGINES = ("ffmpeg", "remotion")  # task #140
+
+
+def _parse_form_options(payload: dict) -> dict:
+    """Validate the optional form options on POST /plan (issue #145).
+
+    Runs BEFORE any Claude spend: a malformed option is a 400 and
+    nothing is persisted. Returns the resolved options (only the keys
+    the caller sent, plus the preset's resolved ``style_preset`` key).
+    """
+    opts: dict = {}
+    for key in ("niche", "thumbnail_text", "voice_id"):
+        raw = payload.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            raise HTTPException(
+                status_code=400, detail=f"{key} must be a string"
+            )
+        raw = raw.strip()
+        if key == "thumbnail_text" and len(raw) > MAX_THUMBNAIL_TEXT_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "thumbnail_text must be "
+                    f"{MAX_THUMBNAIL_TEXT_LENGTH} characters or less"
+                ),
+            )
+        if key == "voice_id" and len(raw) > 100:
+            raise HTTPException(
+                status_code=400,
+                detail="voice_id must be 100 characters or less",
+            )
+        if raw:
+            opts[key] = raw
+    provider = payload.get("tts_provider")
+    if provider is not None and provider != "":
+        if provider not in TTS_PROVIDERS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "tts_provider must be one of "
+                    f"{', '.join(TTS_PROVIDERS)}"
+                ),
+            )
+        opts["tts_provider"] = provider
+    if payload.get("style_preset") not in (None, ""):
+        try:
+            opts["style_preset"] = resolve_style_preset(
+                payload.get("style_preset")
+            )["key"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if payload.get("voice_preset") not in (None, ""):
+        try:
+            opts["voice_preset"] = resolve_voice_preset(
+                payload.get("voice_preset")
+            )["key"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hook_clip = payload.get("ai_hook_clip")
+    if hook_clip is not None:
+        if not isinstance(hook_clip, bool):
+            raise HTTPException(
+                status_code=400, detail="ai_hook_clip must be a boolean"
+            )
+        opts["ai_hook_clip"] = hook_clip
+    motion_engine = payload.get("motion_engine")
+    if motion_engine is not None:
+        if motion_engine not in MOTION_ENGINES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"motion_engine must be one of {', '.join(MOTION_ENGINES)}",
+            )
+        opts["motion_engine"] = motion_engine
+    return opts
+
+
+def _plan_form_options(plan) -> dict:
+    """Form options stored with a plan ({} for plans without any)."""
+    try:
+        story = json.loads(plan.story_json or "null")
+    except (TypeError, ValueError):
+        return {}
+    opts = story.get("form_options") if isinstance(story, dict) else None
+    return opts if isinstance(opts, dict) else {}
+
+
+_HOOK_SATISFIED_SOURCES = ("user-upload", "runway")
+
+
+def compute_hook_status(
+    form_options: dict | None, scene0_source, scene0_idx: int = 0
+) -> dict:
+    """Issue #143: is the requested AI hook clip actually on the hook
+    scene (the first scene)?
+
+    ``satisfied`` only when the first scene is a supplied clip
+    (``user-upload``) or a Runway clip. Pure — callers pass the stored
+    form options and the first scene's ``asset_source`` / ``idx``.
+    Note real plans number scenes from 1 (build_scene_plan), so the
+    hook scene is the first by idx order, not literally ``idx == 0``.
+    """
+    requested = bool((form_options or {}).get("ai_hook_clip"))
+    return {
+        "requested": requested,
+        "scene_idx": scene0_idx,
+        "scene_source": scene0_source,
+        "satisfied": scene0_source in _HOOK_SATISFIED_SOURCES,
+    }
+
+
+def _plan_hook_status(plan, scenes) -> dict:
+    first = min(scenes, key=lambda s: s.idx, default=None)
+    return compute_hook_status(
+        _plan_form_options(plan),
+        first.asset_source if first else None,
+        first.idx if first else 0,
+    )
+
+
 def _plan_caption_style(plan) -> str:
     """The caption style stored with a plan (default preset for plans
     created before #142)."""
@@ -867,6 +998,26 @@ async def get_caption_styles(
 ):
     """Caption style presets for the form selector (chair-stand first)."""
     return {"default": DEFAULT_CAPTION_STYLE, "styles": list_caption_styles()}
+
+
+@router.get("/style-presets")
+async def get_style_presets(
+    current_user: User = Depends(require_full_access_user),
+):
+    """Style presets for the form selector (chair-stand first)."""
+    return {
+        "default": DEFAULT_STYLE_PRESET,
+        "presets": list_style_presets(),
+    }
+
+
+@router.get("/voice-presets")
+async def get_voice_presets(
+    current_user: User = Depends(require_full_access_user),
+):
+    """Voice-style presets for the form selector (#152). There is no
+    default preset: picking none keeps the Voiceover settings."""
+    return {"default": None, "presets": list_voice_presets()}
 
 
 @router.post("/plan")
@@ -901,7 +1052,18 @@ async def create_plan(
     never silently substituted.
     """
     topic = _validate_topic(payload)
-    format_name = str(payload.get("format") or DEFAULT_FORMAT).strip()
+    # Issue #145: optional form options, validated BEFORE any Claude
+    # spend. A preset supplies format / caption style only when the
+    # caller did not send them explicitly.
+    form_options = _parse_form_options(payload)
+    preset = (
+        resolve_style_preset(form_options["style_preset"])
+        if "style_preset" in form_options else None
+    )
+    format_name = str(
+        payload.get("format")
+        or (preset["format"] if preset else DEFAULT_FORMAT)
+    ).strip()
     try:
         format_cfg = load_format(format_name)
     except FileNotFoundError as exc:
@@ -930,13 +1092,32 @@ async def create_plan(
     # the plan and read by the render worker, so it reaches the burned
     # captions.
     try:
-        caption_style = resolve_caption_style(payload.get("caption_style"))
+        caption_style = resolve_caption_style(
+            payload.get("caption_style")
+            or (preset["caption_style"] if preset else None)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Gate 5: validate the router options BEFORE any Claude call is
     # spent — a malformed budget / hero list is a 400, not a wasted
     # chain run.
-    routing_budget, routing_approvals = _parse_routing_options(payload)
+    # Issue #145: the AI hook clip marks the hook scene as the hero
+    # candidate when no hero option was sent. Budget is untouched
+    # (default 0), so the router still needs a budget + approval
+    # before any spend. Issue #143: real plans number scenes from 1,
+    # so the approval is re-pointed at the actual first scene idx
+    # once the shot plan exists (below, before routing).
+    routing_payload = payload
+    hook_checkbox_approval = (
+        bool(form_options.get("ai_hook_clip"))
+        and payload.get("hero") is not True
+        and payload.get("hero_scenes") is None
+    )
+    if hook_checkbox_approval:
+        routing_payload = {**payload, "hero_scenes": [0]}
+    routing_budget, routing_approvals = _parse_routing_options(
+        routing_payload
+    )
 
     dry_run = bool(payload.get("dry_run")) or is_dry_run_enabled()
 
@@ -1057,6 +1238,10 @@ async def create_plan(
     # (the run_id the plan names) instead of an anonymous staging
     # directory.
     plan_id = str(uuid.uuid4())
+    if hook_checkbox_approval and shot_plan["scenes"]:
+        # #143: approve the real first scene (idx is 1-based in real
+        # plans), not a literal 0 that matches nothing.
+        routing_approvals = {int(shot_plan["scenes"][0].get("idx", 0))}
     routing_results, routing_warnings = await route_plan(
         shot_plan["scenes"],
         budget=routing_budget,
@@ -1118,7 +1303,11 @@ async def create_plan(
         ),
         generation_id=generation_id,
         story=(
-            {**story, "caption_style": caption_style}
+            {
+                **story,
+                "caption_style": caption_style,
+                **({"form_options": form_options} if form_options else {}),
+            }
             if isinstance(story, dict) else story
         ),
         evidence=evidence,
@@ -1190,6 +1379,8 @@ async def create_plan(
         "topic": topic,
         "hook_text": hook_text,
         "format": format_cfg.get("name", format_name),
+        "caption_style": caption_style,
+        "form_options": form_options,
         "target_seconds": target_seconds,
         "hooks": hooks,
         "picked_hook_idx": picked_hook_idx,
@@ -1292,6 +1483,7 @@ def _shot_plan_response(plan: ShotPlan, scenes: list[ShotScene]) -> dict:
         "planned_duration_s": plan.planned_duration_s,
         "measured_duration_s": plan.measured_duration_s,
         "routing_warnings": plan_routing_warnings(scenes),
+        "hook_status": _plan_hook_status(plan, scenes),
         "created_at": (
             plan.created_at.isoformat()
             if plan.created_at is not None
@@ -1926,6 +2118,7 @@ async def approve_shot_plan(
     plan_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_full_access_user),
+    payload: dict | None = Body(default=None),
 ):
     """Approve the plan for render — enforced server-side. Returns
     400 listing the blocking scenes unless every scene has
@@ -1952,6 +2145,31 @@ async def approve_shot_plan(
                 "blocking_scenes": blocking,
             },
         )
+    # Issue #143: a requested AI hook clip must not silently go missing.
+    hook = _plan_hook_status(plan, scenes)
+    acknowledged = False
+    if hook["requested"] and not hook["satisfied"]:
+        if not (isinstance(payload, dict) and payload.get("acknowledge_no_hook") is True):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "An AI hook clip was requested but scene 1 has none. "
+                    "Upload the AI hook clip to scene 1, or approve with "
+                    "acknowledge_no_hook=true to render without it."
+                ),
+            )
+        acknowledged = True
+        try:
+            story = json.loads(plan.story_json or "null")
+        except (TypeError, ValueError):
+            story = None
+        if not isinstance(story, dict):
+            story = {}
+        opts = story.get("form_options")
+        opts = dict(opts) if isinstance(opts, dict) else {}
+        opts["no_hook_acknowledged"] = True
+        story["form_options"] = opts
+        plan.story_json = json.dumps(story)
     plan.status = "approved"
     for scene in scenes:
         scene.approved = True
@@ -1960,7 +2178,10 @@ async def approve_shot_plan(
         job_id=plan.id,
         stage="shot-plan",
         status="approved",
-        detail=f"shot plan {plan.id} approved ({len(scenes)} scenes)",
+        detail=(
+            f"shot plan {plan.id} approved ({len(scenes)} scenes)"
+            + (" — rendering without requested AI hook clip (acknowledged)" if acknowledged else "")
+        ),
     )
     await db.commit()
     await db.refresh(plan)
@@ -2083,6 +2304,7 @@ async def render_shot_plan(
                 "story": json.loads(plan.story_json or "null"),
                 "evidence": json.loads(plan.evidence_json or "null"),
                 "caption_style": _plan_caption_style(plan),
+                "form_options": _plan_form_options(plan),
                 "planned_duration_s": plan.planned_duration_s,
                 "scenes": scene_dicts,
             }

@@ -777,16 +777,64 @@ function AIVideoModal({
     { key: 'classic', label: 'Classic — white to yellow karaoke' },
   ];
   const [captionStyle, setCaptionStyle] = useState(CAPTION_STYLE_OPTIONS[0].key);
+  // Issue #145 — style presets (mirror of backend utils/style_presets.py;
+  // chair-stand Myth vs Data is FIRST and the default). Music bed is
+  // NOT offered: the repo has no music-bed engine or licensed track.
+  const STYLE_PRESET_OPTIONS = [
+    {
+      key: 'chair_stand_myth_vs_data',
+      caption_style: 'chair_stand',
+      label: 'Chair-stand · Myth vs Data — claim → basics → twist → verdict + dare; gold captions; safe zones ≥220px top / ≥500px bottom',
+    },
+    {
+      key: 'bodytruth_test',
+      caption_style: 'chair_stand',
+      label: 'BodyTruth Test — hook → setup → attempt → result → loop dare',
+    },
+  ];
+  const [stylePreset, setStylePreset] = useState(STYLE_PRESET_OPTIONS[0].key);
+  // Issue #152 — voice-style presets (mirror of backend
+  // utils/voice_presets.py). '' = none: keep the Voiceover settings.
+  const VOICE_PRESET_OPTIONS = [
+    { key: '', label: 'None — use Voiceover settings' },
+    {
+      key: 'american_sports_broadcast',
+      label: 'American sports-broadcast — energetic American voice (free Edge en-US-RogerNeural), 150–165 WPM target',
+    },
+  ];
+  const [voicePreset, setVoicePreset] = useState('');
+  // Task #140 — motion graphics engine for motion-plate scenes only.
+  // 'ffmpeg' (default) sends nothing; 'remotion' is opt-in per video.
+  const MOTION_ENGINE_OPTIONS = [
+    { key: 'ffmpeg', label: 'FFmpeg plates (default)' },
+    { key: 'remotion', label: 'Remotion data pages' },
+  ];
+  const [motionEngine, setMotionEngine] = useState('ffmpeg');
+  const [thumbnailText, setThumbnailText] = useState('');
+  const [aiHookClip, setAiHookClip] = useState(false);
 
   const generateShotPlan = async () => {
-    const topic = (form?.topic || form?.niche || '').trim();
+    const topic = (form?.topic || '').trim();
     const hookText = (scriptState?.hook || '').trim();
     if (!topic) {
-      setShotPlanError('Enter a topic first — the Shot Plan is built from it.');
+      setShotPlanError(
+        form?.niche && form.niche !== 'general'
+          ? 'Enter a Topic first — Niche is only the category, the Shot Plan is built from the Topic.'
+          : 'Enter a Topic first — the Shot Plan is built from it.'
+      );
       return;
     }
     if (!hookText) {
       setShotPlanError('Pick a hook first (Step 1) — the plan opens with it.');
+      return;
+    }
+    const scriptSeed = (
+      scriptState?.full_script
+      || composeScriptFromParts(scriptState?.hook || '', scriptState?.body || '', scriptState?.cta || '')
+      || ''
+    ).trim();
+    if (thumbnailText.trim().length > 80) {
+      setShotPlanError('Thumbnail text must be 80 characters or less.');
       return;
     }
     const sources = sourcesText.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -803,6 +851,16 @@ function AIVideoModal({
         sources,
         caption_style: captionStyle,
         dry_run: form.dryRun !== false,
+        target_seconds: Number(form.duration_seconds) || 45,
+        ...(scriptSeed ? { script_seed: scriptSeed } : {}),
+        niche: (form.niche || '').trim(),
+        thumbnail_text: thumbnailText.trim(),
+        tts_provider: form.tts_provider || 'free',
+        voice_id: form.voice_id || '',
+        style_preset: stylePreset,
+        ...(voicePreset ? { voice_preset: voicePreset } : {}),
+        ...(motionEngine === 'remotion' ? { motion_engine: 'remotion' } : {}),
+        ai_hook_clip: aiHookClip,
       });
       if (!data?.shot_plan_id) {
         throw new Error('The server did not return a shot plan id.');
@@ -1287,6 +1345,58 @@ function AIVideoModal({
             <div className="text-[11px] text-[#71717A] mt-1">
               Claims are checked against these only. A claim with no matching source is flagged for you to review — never cited or cut automatically.
             </div>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-style-preset">
+              Style preset
+            </label>
+            <select
+              id="plan-style-preset"
+              value={stylePreset}
+              onChange={(e) => {
+                const opt = STYLE_PRESET_OPTIONS.find((o) => o.key === e.target.value);
+                setStylePreset(e.target.value);
+                if (opt) setCaptionStyle(opt.caption_style);
+              }}
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7]"
+            >
+              {STYLE_PRESET_OPTIONS.map((o) => (
+                <option key={o.key} value={o.key}>{o.label}</option>
+              ))}
+            </select>
+            <div className="text-[11px] text-[#71717A] mt-1">
+              Narration targets 150–165 WPM with ~0.65s beat pauses. No music bed yet — narration only.
+            </div>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-voice-preset">
+              Voice style preset
+            </label>
+            <select
+              id="plan-voice-preset"
+              value={voicePreset}
+              onChange={(e) => setVoicePreset(e.target.value)}
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7]"
+            >
+              {VOICE_PRESET_OPTIONS.map((o) => (
+                <option key={o.key} value={o.key}>{o.label}</option>
+              ))}
+            </select>
+            <div className="text-[11px] text-[#71717A] mt-1">
+              Free — uses no credits. If Edge TTS is unreachable the free chain falls back to another voice; the actual voice is recorded in the export.
+            </div>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-motion-engine">
+              Motion graphics
+            </label>
+            <select
+              id="plan-motion-engine"
+              value={motionEngine}
+              onChange={(e) => setMotionEngine(e.target.value)}
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7]"
+            >
+              {MOTION_ENGINE_OPTIONS.map((o) => (
+                <option key={o.key} value={o.key}>{o.label}</option>
+              ))}
+            </select>
+            <div className="text-[11px] text-[#71717A] mt-1">
+              Remotion replaces only motion-plate scenes and renders noticeably slower. It takes effect only if the server has Remotion enabled; otherwise plates are used and that is recorded in the export.
+            </div>
             <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-caption-style">
               Caption style
             </label>
@@ -1300,6 +1410,32 @@ function AIVideoModal({
                 <option key={o.key} value={o.key}>{o.label}</option>
               ))}
             </select>
+            <label className="block mt-3 text-[11px] font-bold text-[#71717A] uppercase tracking-widest" htmlFor="plan-thumbnail-text">
+              Thumbnail text (optional, max 80)
+            </label>
+            <input
+              id="plan-thumbnail-text"
+              value={thumbnailText}
+              onChange={(e) => setThumbnailText(e.target.value)}
+              maxLength={80}
+              placeholder="e.g. Can you stand up 10 times?"
+              className="w-full mt-1 px-3 py-2 bg-[#09090B] border border-[#27272A] rounded-lg text-xs text-[#E4E4E7] placeholder-[#52525B]"
+            />
+            <label className="flex items-start gap-2 mt-3 text-xs text-[#E4E4E7]" htmlFor="plan-ai-hook-clip">
+              <input
+                id="plan-ai-hook-clip"
+                type="checkbox"
+                checked={aiHookClip}
+                onChange={(e) => setAiHookClip(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                AI hook clip — I will supply an AI hook clip: after planning, upload it to scene 1 in the review below ($0). This form does not generate one; Runway generation needs a credit budget and an API key and is not triggered from here.
+              </span>
+            </label>
+            <div className="text-[11px] text-[#71717A] mt-3">
+              Your own clips: after the plan is generated, upload a clip for any scene in the review below and approve each upload before approving the plan.
+            </div>
             <div className="flex items-center gap-2 mt-3 flex-wrap">
               <button
                 onClick={generateShotPlan}
@@ -1521,6 +1657,16 @@ function AIVideoModal({
               <p className="mt-1.5 text-[11px] text-[#52525B]">
                 {form.scene_mode === 'ai' ? '⚡ All scenes use RunwayML (max credits)' : form.scene_mode === 'auto' ? '⚡ Up to 3 AI scenes + stock fill (~180 credits max)' : '✦ Stock footage only — no Runway spend'}
               </p>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-[#71717A] uppercase tracking-widest mb-2" htmlFor="video-topic">Topic</label>
+              <input
+                id="video-topic"
+                value={form.topic || ''}
+                onChange={(e) => setForm(prev => ({ ...prev, topic: e.target.value }))}
+                placeholder="what the video is about, e.g. the chair-stand test"
+                className="w-full bg-[#09090B] border border-[#27272A] rounded-xl p-3 text-white focus:border-[#3B82F6] outline-none"
+              />
             </div>
             <div>
               <label className="block text-[11px] font-bold text-[#71717A] uppercase tracking-widest mb-2">Niche</label>
@@ -1994,6 +2140,7 @@ export default function Dashboard({ mode = 'generate' }) {
     cta: '',
     duration_seconds: 45,
     scene_mode: 'stock',
+    topic: '',
     niche: 'general',
     character_source: 'generate',
     preset_id: '',
@@ -2150,6 +2297,7 @@ export default function Dashboard({ mode = 'generate' }) {
       cta: '',
       duration_seconds: 45,
       scene_mode: 'stock',
+      topic: '',
       niche: 'general',
       character_source: 'generate',
       preset_id: '',

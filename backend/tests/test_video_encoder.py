@@ -747,3 +747,53 @@ def test_worker_marks_plan_failed_when_validation_fails(
                         p.unlink()
                     except OSError:
                         pass
+
+
+# ── #163: proportional T2 tolerance ─────────────────────────────────────────
+
+def _fake_probe(duration):
+    return {
+        "streams": [
+            {"codec_type": "video", "width": 1080, "height": 1920},
+            {"codec_type": "audio"},
+        ],
+        "format": {"duration": str(duration)},
+    }
+
+
+def test_tolerance_is_max_of_floor_and_ten_percent():
+    from utils.video_encoder import duration_tolerance_s
+
+    assert duration_tolerance_s(6.0) == 1.5  # short plan keeps the floor
+    assert duration_tolerance_s(31.54) == pytest.approx(3.154)
+
+
+def test_validate_output_gtts_pace_drift_passes_gross_fails(tmp_path, monkeypatch):
+    import utils.video_encoder as ve
+
+    f = tmp_path / "v.mp4"
+    f.write_bytes(b"x")
+    monkeypatch.setattr(ve, "_ffprobe_json", lambda p: _fake_probe(33.98))
+    assert ve.validate_output(f, 31.54)["ok"] is True
+    monkeypatch.setattr(ve, "_ffprobe_json", lambda p: _fake_probe(31.54 * 1.5))
+    result = ve.validate_output(f, 31.54)
+    assert result["ok"] is False
+    assert "tolerance ±3.15s" in result["reason"]
+    # Short plan: 1.5s floor still applies.
+    monkeypatch.setattr(ve, "_ffprobe_json", lambda p: _fake_probe(7.7))
+    assert ve.validate_output(f, 6.0)["ok"] is False
+
+
+def test_quality_t2_uses_shared_proportional_tolerance(tmp_path, monkeypatch):
+    import utils.quality_evaluator as qe
+    import utils.video_encoder as ve
+
+    f = tmp_path / "v.mp4"
+    f.write_bytes(b"x")
+    monkeypatch.setattr(ve, "_ffprobe_json", lambda p: _fake_probe(33.98))
+    _t1, t2 = qe._check_t1_t2(str(f), 31.54, _fake_probe(33.98))
+    assert t2["status"] == "pass"
+    assert "±3.15s" in t2["detail"]
+    monkeypatch.setattr(ve, "_ffprobe_json", lambda p: _fake_probe(47.31))
+    _t1, t2 = qe._check_t1_t2(str(f), 31.54, _fake_probe(47.31))
+    assert t2["status"] == "fail"

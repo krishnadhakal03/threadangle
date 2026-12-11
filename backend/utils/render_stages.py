@@ -51,6 +51,10 @@ logger = logging.getLogger("render_stages")
 #: provider that actually delivered the audio), and ``assemble``
 #: (one row per attempt when the ffmpeg path falls back to moviepy
 #: — the harness sums durations per stage).
+#: ``qa`` (Gate 5 ``evaluate_video``) runs inside ``finalize`` and is
+#: also recorded as its own top-level row. A stage that raises records
+#: a row with detail ``FAILED: ...`` (an in-flight ``tts`` failure is
+#: recorded under the bare ``tts`` name — the provider is unknown).
 STAGE_NAMES = frozenset(
     {
         "plan_load",
@@ -60,7 +64,22 @@ STAGE_NAMES = frozenset(
         "asset_prep",
         "assemble",
         "validation",
+        "qa",
         "finalize",
+    }
+)
+
+#: Child rows of ``assemble`` (dotted names). They are INSIDE the
+#: ``assemble`` total row, so readers that sum stages must exclude
+#: them (see :func:`read_stage_times`, :func:`stage_breakdown`).
+#: ``assemble.stitch_encode`` is one ffmpeg pass covering scale/crop/
+#: concat/caption-burn/audio-mux/encode — the audio mix cannot be
+#: timed separately without changing the pipeline.
+ASSEMBLE_CHILD_STAGES = frozenset(
+    {
+        "assemble.captions",
+        "assemble.stitch_encode",
+        "assemble.thumbnail",
     }
 )
 
@@ -242,6 +261,10 @@ def read_stage_times(
     from before migration 0008) or no rows match the job ids. The
     caller treats ``None`` as "use the old phase-attributed path"
     and LOGS that fallback, never silently.
+
+    Dotted child stages (``assemble.*``) are EXCLUDED: their time is
+    already inside the ``assemble`` total row and the harness sums
+    everything it reads, so including them would double count.
     """
     ids = [str(job_id) for job_id in (job_ids or []) if job_id is not None]
     if not ids:
@@ -250,6 +273,7 @@ def read_stage_times(
         rows = conn.execute(
             "SELECT stage, SUM(duration_ms) / 1000.0 FROM "
             "render_stage_timings WHERE job_id IN (%s) "
+            "AND stage NOT GLOB '*.*' "
             "GROUP BY stage" % ",".join("?" * len(ids)),
             ids,
         ).fetchall()
@@ -263,3 +287,98 @@ def read_stage_times(
     if not rows:
         return None
     return {str(stage): round(float(seconds or 0.0), 3) for stage, seconds in rows}
+
+
+def stage_breakdown(
+    conn: sqlite3.Connection, job_ids: list[str | int | None]
+) -> dict | None:
+    """JSON-serializable per-stage breakdown for a render, or ``None``.
+
+    ``total_s`` sums TOP-LEVEL stages only; dotted ``assemble.*``
+    children are nested under their parent (they are inside its
+    time). ``validation`` and ``qa`` run INSIDE ``finalize`` in
+    ``_render``, so when a ``finalize`` row exists they are nested
+    under it too — counting them at top level would double-count
+    their time and the breakdown would exceed the render's wall
+    clock. Stages are sorted by seconds descending. Shares are
+    percentages of the total; children also carry
+    ``share_of_parent_pct``. Never raises: a missing table or no
+    rows gives ``None``.
+    """
+    ids = [str(j) for j in (job_ids or []) if j is not None]
+    if not ids:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT stage, SUM(duration_ms) / 1000.0 FROM "
+            "render_stage_timings WHERE job_id IN (%s) "
+            "GROUP BY stage" % ",".join("?" * len(ids)),
+            ids,
+        ).fetchall()
+    except sqlite3.Error as exc:
+        logger.warning("[render_stages] cannot read stage timings: %s", exc)
+        return None
+    if not rows:
+        return None
+    try:
+        secs = {str(st): float(v or 0.0) for st, v in rows}
+        # validation + qa are timed inside finalize; nest them there
+        # (see docstring) instead of double-counting at top level.
+        nested = (
+            {"validation", "qa"} & set(secs) if "finalize" in secs else set()
+        )
+        top = {
+            k: v
+            for k, v in secs.items()
+            if "." not in k and k not in nested
+        }
+        total = sum(top.values())
+
+        def pct(part: float, whole: float) -> float:
+            return round(part / whole * 100.0, 1) if whole > 0 else 0.0
+
+        stages = []
+        for name, val in sorted(top.items(), key=lambda kv: -kv[1]):
+            entry: dict = {
+                "stage": name,
+                "seconds": round(val, 3),
+                "share_pct": pct(val, total),
+            }
+            kids = [
+                (k, v) for k, v in secs.items() if k.startswith(name + ".")
+            ]
+            if name == "finalize":
+                kids += [(k, secs[k]) for k in sorted(nested)]
+            if kids:
+                entry["children"] = [
+                    {
+                        "stage": k,
+                        "seconds": round(v, 3),
+                        "share_pct": pct(v, total),
+                        "share_of_parent_pct": pct(v, val),
+                    }
+                    for k, v in sorted(kids, key=lambda kv: -kv[1])
+                ]
+            stages.append(entry)
+        return {"total_s": round(total, 3), "stages": stages}
+    except Exception as exc:  # noqa: BLE001 — never raises
+        logger.warning("[render_stages] stage_breakdown failed: %s", exc)
+        return None
+
+
+def format_stage_breakdown(breakdown: dict | None) -> str:
+    """One-line summary: ``stage=12.3s (45%) ... total=27.0s``."""
+    if not breakdown:
+        return "no stage timings"
+    parts = []
+    for st in breakdown.get("stages", []):
+        parts.append(
+            f"{st['stage']}={st['seconds']:.1f}s ({st['share_pct']:.0f}%)"
+        )
+        for ch in st.get("children", []):
+            parts.append(
+                f"{ch['stage']}={ch['seconds']:.1f}s "
+                f"({ch['share_pct']:.0f}%)"
+            )
+    parts.append(f"total={breakdown.get('total_s', 0):.1f}s")
+    return " ".join(parts)

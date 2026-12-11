@@ -191,3 +191,45 @@ def test_rendered_caption_pixels_inside_safe_zone(tmp_path, style):
     assert rows, "no caption pixels rendered"
     assert min(rows) >= CAPTION_SAFE_TOP_PX, f"caption at y={min(rows)}"
     assert max(rows) <= h - CAPTION_SAFE_BOTTOM_PX, f"caption at y={max(rows)}"
+
+
+# ── #148: T6 caption overshoot (narration longer than trimmed video) ───────
+
+def test_caption_overshoot_past_trimmed_video_fails_then_clamp_passes():
+    """Observed e2e (#143, bodytruth_test): narration 28.83s, video
+    normalized to the planned 27.37s, last Whisper word ends 27.56s.
+    Raw words fail T6; clamped to the final video length they pass —
+    with starts untouched and no word shifted earlier."""
+    from utils.caption_generator import clamp_caption_words_to_duration
+    from utils.quality_evaluator import _validate_caption_words
+
+    words = [
+        {"word": "Go", "start": 26.40, "end": 26.70},
+        {"word": "now", "start": 26.80, "end": 27.10},
+        {"word": "outside", "start": 27.20, "end": 27.56},  # past 27.37+0.1
+        {"word": "tail", "start": 27.60, "end": 27.90},  # entirely cut off
+    ]
+    video_dur = 27.37
+    ok, _detail, _ev = _validate_caption_words(words, video_dur)
+    assert ok is False
+
+    fitted = clamp_caption_words_to_duration(words, video_dur)
+    assert [w["word"] for w in fitted] == ["Go", "now", "outside"]
+    assert fitted[2]["start"] == 27.20  # not shifted
+    assert fitted[2]["end"] == pytest.approx(27.37)
+    assert fitted[0] == words[0] and fitted[1] == words[1]  # in-range untouched
+    assert all(f["start"] == w["start"] for f, w in zip(fitted, words))
+    ok, detail, _ev = _validate_caption_words(
+        # non-uniform spacing so only the overshoot rule is under test
+        [{"word": "a", "start": 0.0, "end": 0.31}] + fitted, video_dur
+    )
+    assert ok is True, detail
+
+
+def test_clamp_leaves_in_range_words_and_input_unmodified():
+    from utils.caption_generator import clamp_caption_words_to_duration
+
+    words = [{"word": "a", "start": 0.0, "end": 0.5}]
+    out = clamp_caption_words_to_duration(words, 10.0)
+    assert out == words and out is not words
+    assert clamp_caption_words_to_duration(words, None) == words

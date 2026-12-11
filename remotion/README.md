@@ -1,51 +1,62 @@
-# ThreadAngle Remotion package — Phase 4 benchmark only (Gate 0)
+# ThreadAngle Remotion package
 
-Own package (own `package.json`, own `node_modules`) — its
-dependencies never enter the FastAPI backend or the Vite
-frontend. No integration code exists yet: the Gate 1 benchmark
-decides ADOPT / ADOPT-PARTIAL / REJECT, and only what it
-justifies gets built (Gates 3–4).
+Own package (own `package.json`, `node_modules`) — its dependencies never
+enter the FastAPI backend or the Vite frontend. Since task #140 it is
+**no longer benchmark-only**: Gate 1 was re-decided **ADOPT-PARTIAL**
+(see `docs/remotion-gate1.md`). Remotion renders motion-plate scenes only,
+opt-in per video, behind `REMOTION_ENABLED` (default `0`).
 
-## Contents (Gate 0)
+## Templates (`src/compositions/`)
 
-- `src/compositions/BenchmarkProbe.tsx` — the ONE minimal light
-  composition: flat background, one title line, one caption
-  line. No `<Video>`, no blur, no backdrop-filter, no confetti.
-- `src/components/` — empty placeholder; shared components
-  (`KineticCaption`, `TitleCard`, `StatVisual`, `EndCard`,
-  `Transition`) arrive in Gate 4 only if adopted.
-- `remotion.config.ts` — jpeg frames, concurrency 1, overwrite.
-- `package.json` / `package-lock.json` — exact pinned versions
-  (§5 of the Phase 4 plan): Remotion 4.0.548, React 19.2.4,
-  TypeScript 5.9.3 (latest 5.x at install time).
+All 1080x1920 @ 30 fps; duration comes from the `durationInFrames` prop
+(`calculateMetadata`). Reveal frames are scene-relative and computed by
+`backend/utils/remotion_render.py` from real word timings.
 
-## Registry defect workaround — read before touching `overrides`
+| id | props |
+|---|---|
+| `DataPage` | `kicker, stat, headline, rows[{label, revealFrame}] (max 3), source, statRevealFrame, headlineRevealFrame, durationInFrames` — the stat pops in at full value (never a count-up) |
+| `HookFirst` | `headline, subline, revealFrame, durationInFrames` |
+| `EndCard` | `headline, subline, revealFrame, durationInFrames` (CTA) |
+| `BenchmarkProbe` | none (toolchain probe, 3 s) |
 
-On 2026-12-02 the install failed three times: npm resolves the
-`@babel` 7.x line to `latest-7` (7.29.17), but the 7.29.17
-tarballs 404 on registry.npmjs.org while the 7.29.7 tarballs
-return HTTP 200 (verified per package with `curl -I`). The
-`overrides` block pins all 16 `@babel/*` packages in the tree to
-7.29.7. Re-check before removing it: delete `overrides`, run
-`npm install --package-lock-only`, and confirm no 7.29.17 entry
-remains in `package-lock.json`. If the registry carries 7.29.17
-tarballs again (or a later 7.x), the overrides can go.
+Shared pieces (DotGrid, Fade, Pop, Rule, Tick, Source; navy `#0B1530` /
+gold `#F5B942`) live in `src/components/common.tsx`. The font is bundled
+at `public/fonts/NotoSans-ExtraBold.ttf` and loaded via `staticFile` —
+no network at render time.
 
-## Browser
+## Composition rules
 
-Chrome Headless Shell lives in `node_modules/.remotion`
-(~243 MB unpacked, pulled once with `npx remotion browser
-ensure`, ~102 MB download). It is git-ignored with the rest of
-`node_modules/`.
+Light only: flat colours, hard text shadows. No blur / backdrop-filter /
+confetti, no `<Video>` (headless Chromium renders it black silently), no
+CSS transform on an `<svg>` (inner elements only), mid-scene flashes
+guarded with `if (frame < at) return null`. Safe zone: all text between
+y=220 and y=1420.
 
-## Probe (Gate 0, this VM)
+## Install the toolchain
 
 ```sh
-TMPDIR=~/workspace/tmp_remotion npx remotion render BenchmarkProbe \
-  ~/workspace/tmp_remotion/benchmark_probe.mp4 \
-  --concurrency=1 --image-format=jpeg --muted
+cd remotion && npm install && npx remotion browser ensure
+npx tsc --noEmit        # typecheck
 ```
 
-Wall time on this VM (1.5 shared CPUs): 1m26s for the 3-second
-segment — a toolchain proof, not a benchmark number. Full
-evidence: `~/workspace/threadangle-plan/phase4-gates/gate0-report.md`.
+Registry note: the `overrides` block pins all `@babel/*` packages to
+7.29.7 because the 7.29.17 tarballs 404 on registry.npmjs.org (seen
+2026-12-02). Re-check before removing it.
+
+## Render discipline
+
+- Never render full production videos while testing: 1–2 stills
+  (`npx remotion still`) or a 2 s low-res preview.
+- Backend renders go through `render_remotion_segment`: takes
+  `~/workspace/.render_lock` (waits on a fresh foreign lock, never
+  stomps it), `TMPDIR=~/workspace/tmp_remotion` (never `/tmp`),
+  ≤90-frame chunks with `--concurrency=1 --image-format=jpeg --muted`,
+  ffmpeg concat, non-black luma assertion, per-chunk timeout
+  (`REMOTION_CHUNK_TIMEOUT_S`, default 600).
+- Manual probe:
+
+```sh
+TMPDIR=~/workspace/tmp_remotion npx remotion still src/index.ts DataPage \
+  ~/workspace/tmp_remotion/dp.jpg --frame=60 --image-format=jpeg \
+  --props=props.json
+```
