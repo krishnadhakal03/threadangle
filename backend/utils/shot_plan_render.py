@@ -142,6 +142,7 @@ from utils.video_pipeline import (
     RAW_DIR,
     ScenePlan,
     _download_file,
+    _stock_http_client,
     _ffprobe_duration,
     _image_to_mp4,
     _render_cta_card,
@@ -468,16 +469,9 @@ async def _try_stock_retry_for_plate(
         queries = [
             q for q in list(primary) + ([broader] if broader else []) if q
         ][:2]
-        import httpx
-
         dest = RAW_DIR / f"{run_id}_scene_{scene_plan.idx}_stock_retry.mp4"
-        # trust_env=False: the app is local-first and downloads stock
-        # directly. With the default, httpx parses the process proxy
-        # env at client construction — a NO_PROXY entry with bracketed
-        # IPv6 (e.g. "[::1]") raises InvalidURL before any request,
-        # which silently killed the retry on this VM.
-        async with httpx.AsyncClient(
-            timeout=60.0, follow_redirects=True, trust_env=False
+        async with _stock_http_client(
+            timeout=60.0, follow_redirects=True
         ) as client:
             for query in queries:
                 url, provider = await _try_stock_search(query, [])
