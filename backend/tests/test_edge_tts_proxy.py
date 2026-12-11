@@ -104,7 +104,7 @@ def test_no_proxy_env_passes_none(monkeypatch, tmp_path):
 def test_timeouts_default_and_env_override(monkeypatch, tmp_path):
     seen = _install_fake(monkeypatch)
     _run(tmp_path)
-    assert seen["kwargs"]["open_timeout"] == 10
+    assert seen["kwargs"]["open_timeout"] == 60
     monkeypatch.setenv("EDGE_TTS_CONNECT_TIMEOUT_S", "3")
     _run(tmp_path)
     assert seen["kwargs"]["open_timeout"] == 3
@@ -192,3 +192,39 @@ def test_bad_voice_fails_loudly_before_network(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         asyncio.run(et._generate("hello", str(tmp_path / "o.mp3"), "not a voice"))
     assert seen["connects"] == 0
+
+
+def test_timeout_retries_once_then_succeeds(monkeypatch, tmp_path):
+    """First connect times out (approval gate), retry delivers audio."""
+    seen = {"sent": [], "connects": 0}
+
+    class FlakyWebSocket:
+        async def __aenter__(self):
+            seen["connects"] += 1
+            if seen["connects"] == 1:
+                raise TimeoutError()
+            self._messages = [_audio_frame(b"0" * 4096), TURN_END]
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, message):
+            seen["sent"].append(message)
+
+        async def recv(self):
+            return self._messages.pop(0)
+
+    mod = ModuleType("websockets")
+    mod.connect = lambda url, **kwargs: FlakyWebSocket()
+    monkeypatch.setitem(sys.modules, "websockets", mod)
+    out = _run(tmp_path)
+    assert seen["connects"] == 2
+    assert Path(out).stat().st_size == 4096
+
+
+def test_timeout_twice_fails_loudly(monkeypatch, tmp_path):
+    seen = _install_fake(monkeypatch, fail=TimeoutError())
+    with pytest.raises(RuntimeError, match="TimeoutError"):
+        _run(tmp_path)
+    assert seen["connects"] == 2
