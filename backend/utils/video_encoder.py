@@ -309,9 +309,11 @@ def normalize_output_duration(
     * drift within 0.05s: no-op.
     * over plan by <= ``max_adjust_s``: stream-copy trim (``-t`` + ``-c
       copy`` — packet-accurate, no re-encode).
-    * under plan by <= ``max_adjust_s``: pad by cloning the last video
-      frame (``tpad``) and padding the audio (``apad``) — a re-encode,
-      so only used for small gaps.
+    * under plan: NO padding. Cloning the last frame + silent audio
+      manufactures a frozen, silent tail that QA T3/T5 rightly fail
+      (live Dec 11 2026: 0.6s pad -> T3+T5 blocked export). A short
+      file within validation tolerance is a good video; a grossly
+      short one fails validation visibly.
     * drift larger than ``max_adjust_s`` either way: left untouched so
       ``validate_output`` can fail it visibly as a gross mismatch.
 
@@ -359,6 +361,15 @@ def normalize_output_duration(
             "duration_s": duration,
             "reason": "within 0.05s of planned — no adjustment",
         }
+    if drift < 0:
+        return {
+            "adjusted": False,
+            "duration_s": duration,
+            "reason": (
+                f"{-drift:.2f}s under planned — no pad tail "
+                "(frozen frame + silence fails QA T3/T5)"
+            ),
+        }
     if abs(drift) > float(max_adjust_s):
         return {
             "adjusted": False,
@@ -370,29 +381,14 @@ def normalize_output_duration(
         }
     tmp = str(Path(path).with_suffix(".norm.mp4"))
     try:
-        if drift > 0:
-            cmd = [
-                "ffmpeg", "-y",
-                "-i", path,
-                "-t", f"{target:.3f}",
-                "-c", "copy",
-                "-movflags", "+faststart",
-                tmp,
-            ]
-        else:
-            gap = -drift
-            codec, encoder_args = get_encoder(quality=DEFAULT_QUALITY)
-            cmd = [
-                "ffmpeg", "-y",
-                "-i", path,
-                "-vf", f"tpad=stop_mode=clone:stop_duration={gap:.3f}",
-                "-af", f"apad=whole_dur={target:.3f}",
-                "-t", f"{target:.3f}",
-                "-c:v", codec, *encoder_args,
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                tmp,
-            ]
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", path,
+            "-t", f"{target:.3f}",
+            "-c", "copy",
+            "-movflags", "+faststart",
+            tmp,
+        ]
         subprocess.run(
             cmd, check=True, timeout=600,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
