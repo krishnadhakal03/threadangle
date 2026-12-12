@@ -1306,14 +1306,27 @@ def evaluate_creative(
                                     1.0 - len(bad) / len(reveals)), 3)
             c4["detail"] = f"{c4['detail']}; {msg}" if was_flag else msg
     # C5 — visual variety: no more than 2 consecutive beats with the
-    # same visual treatment (asset_source from the Shot Plan).
+    # same visual treatment. Treatment identity: footage sources
+    # (stock, user-upload, runway, local-video) are keyed by the
+    # actual clip (asset_ref) — ten different stock clips are ten
+    # different visuals, not one treatment repeated. Template
+    # sources (motion-plate, remotion) share one look, so they key
+    # by source alone. (Issue #175: a stock-only render flagged as
+    # "motion-plate x10", then would have flagged as "stock x10".)
     if len(scenes) < 3:
         checks.append(
             _check("C5", "visual variety", "creative", "skipped", None,
                    "fewer than 3 scenes — no run can form", {"scenes": len(scenes)})
         )
     else:
-        treatments = [str(s.get("asset_source") or "unplanned") for s in scenes]
+        def _treatment(s):
+            source = str(s.get("asset_source") or "unplanned")
+            if source in {"stock", "user-upload", "runway", "local-video", "local-image"}:
+                ref = str(s.get("asset_ref") or "").strip()
+                return f"{source}:{ref}" if ref else source
+            return source
+
+        treatments = [_treatment(s) for s in scenes]
         max_run, run = 1, 1
         for a, b in zip(treatments, treatments[1:]):
             run = run + 1 if a == b else 1
