@@ -201,6 +201,8 @@ def _normalize_word_token(token: str) -> str:
         "then": "than",
         # Whisper abbreviates "Doctors" to "Dr." (live Dec 11, 2026).
         "dr": "doctor",
+        # Whisper hears "Know" as "No" (live Dec 11, 2026).
+        "no": "know",
     }
     t = homophone_words.get(t, t)
     # Plural stemming, applied to both sides: doctors->doctor,
@@ -1332,9 +1334,30 @@ def _whisper_word_timings(audio_path: str, start_offset: float = 0.0) -> List[di
             end = getattr(w, "end", None)
             if start is None or end is None:
                 continue
+            text = str(word).strip()
+            # Whisper sometimes emits "60%." as ONE token while the
+            # script has two ("sixty percent") — split digit+percent
+            # so sequential alignment can match both words (live
+            # Dec 11, 2026). Timing split at the midpoint.
+            import re as _re
+
+            m = _re.fullmatch(r"(\d+(?:\.\d+)?)%[.,!?]?", text)
+            if m:
+                mid = (float(start) + float(end)) / 2.0
+                timings.append({
+                    "word": m.group(1),
+                    "start": round(float(start) + float(start_offset), 3),
+                    "end": round(mid + float(start_offset), 3),
+                })
+                timings.append({
+                    "word": "percent",
+                    "start": round(mid + float(start_offset), 3),
+                    "end": round(float(end) + float(start_offset), 3),
+                })
+                continue
             timings.append(
                 {
-                    "word": str(word).strip(),
+                    "word": text,
                     "start": round(float(start) + float(start_offset), 3),
                     "end": round(float(end) + float(start_offset), 3),
                 }
