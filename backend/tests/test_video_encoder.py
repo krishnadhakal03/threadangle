@@ -329,13 +329,16 @@ def test_normalize_trims_overlong_file(tmp_path):
     assert validate_output(over, expected_duration_s=6.0)["ok"] is True
 
 
-def test_normalize_pads_short_file(tmp_path):
-    # 5.30s vs 6.00s planned — clone-last-frame + audio pad to plan.
+def test_normalize_never_pads_short_file(tmp_path):
+    # 5.30s vs 6.00s planned — padding clones the last frame over
+    # silence, which QA T3/T5 fail (live Dec 11, 2026). Under-plan
+    # files stay untouched; validation tolerance judges them.
     short = _make_video(tmp_path / "short.mp4", duration=5.3, size="1080x1920")
+    before = short.stat().st_mtime_ns
     result = normalize_output_duration(short, 6.0)
-    assert result["adjusted"] is True, result
-    assert abs(_probe_duration(short) - 6.0) <= 0.5, result
-    assert validate_output(short, expected_duration_s=6.0)["ok"] is True
+    assert result["adjusted"] is False, result
+    assert "no pad tail" in result["reason"]
+    assert short.stat().st_mtime_ns == before
 
 
 def test_normalize_noop_within_threshold(tmp_path):

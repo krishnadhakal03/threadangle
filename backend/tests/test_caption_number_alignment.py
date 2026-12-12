@@ -77,3 +77,9 @@ def test_partial_alignment_keeps_real_timings():
     assert real["more"]["start"] == 1.9
     # Interpolated word sits between its neighbours.
     assert 1.9 <= estimated[0]["start"] < estimated[0]["end"] <= 1.9 + 0.12
+
+
+def test_doctors_abbreviation_and_plural_stem():
+    assert _normalize_word_token("Doctors") == _normalize_word_token("Dr.")
+    assert _normalize_word_token("points.") == _normalize_word_token("point")
+    assert _normalize_word_token("hands") == _normalize_word_token("hand")
