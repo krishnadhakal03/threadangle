@@ -199,8 +199,14 @@ def _normalize_word_token(token: str) -> str:
         # Whisper routinely swaps than/then; in sequential alignment
         # they are the same slot. Live miss Dec 11, 2026.
         "then": "than",
+        # Whisper abbreviates "Doctors" to "Dr." (live Dec 11, 2026).
+        "dr": "doctor",
     }
     t = homophone_words.get(t, t)
+    # Plural stemming, applied to both sides: doctors->doctor,
+    # points->point. Sequential alignment makes this safe.
+    if len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
+        t = t[:-1]
     return t
 
 
