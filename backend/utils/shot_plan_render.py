@@ -520,6 +520,13 @@ async def _try_stock_retry_for_plate(
                         "[SHOTPLAN_RENDER] stock retry row update failed "
                         f"for scene {scene_plan.idx}: {exc}"
                     )
+                # The in-memory scene objects feed QA (C5 visual
+                # variety) and the source counts; without this they
+                # still say motion-plate after a successful retry
+                # (issue #175, live Dec 11 2026).
+                scene_row.asset_source = "stock"
+                scene_row.asset_ref = url
+                scene_plan.asset_source = "stock"
                 return str(dest)
     except Exception as exc:  # noqa: BLE001 — fall through to the plate
         print(
