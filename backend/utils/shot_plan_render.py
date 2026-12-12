@@ -1227,10 +1227,15 @@ async def _render(plan_id: str, user_id: int, factory) -> dict:
                 # try — one render-time stock attempt first (keys may
                 # have been added after routing, or the route-time
                 # search failed transiently). Any failure falls through
-                # to the designed plate below.
-                retry_clip = await _try_stock_retry_for_plate(
-                    factory, batch_id, plan_id, s, scene_plan, run_id
-                )
+                # to the designed plate below. EXCEPT when Remotion was
+                # opted in: the user asked for designed stats cards, and
+                # stock retry hijacked every card scene with the same
+                # clip (live Dec 11, 2026 fire-drill render).
+                retry_clip = None
+                if not use_remotion:
+                    retry_clip = await _try_stock_retry_for_plate(
+                        factory, batch_id, plan_id, s, scene_plan, run_id
+                    )
                 if retry_clip:
                     scene_plan.clip_path = retry_clip
                 else:
