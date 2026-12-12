@@ -205,6 +205,13 @@ def _normalize_word_token(token: str) -> str:
         "no": "know",
     }
     t = homophone_words.get(t, t)
+    # Decades: script "fifties" vs whisper "-50s" (live Dec 11, 2026).
+    decades = {"twenties": "20", "thirties": "30", "forties": "40",
+               "fifties": "50", "sixties": "60", "seventies": "70",
+               "eighties": "80", "nineties": "90"}
+    t = decades.get(t, t)
+    if t[:2].isdigit() and t.endswith("s") and len(t) == 3:
+        t = t[:2]
     # Plural stemming, applied to both sides: doctors->doctor,
     # points->point. Sequential alignment makes this safe.
     if len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
