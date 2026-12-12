@@ -193,6 +193,7 @@ def test_C5_three_consecutive_same_treatment_flags():
     scenes = _good_scenes()
     for s in scenes:
         s["asset_source"] = "stock"
+        s["asset_ref"] = None  # unknown clip identity = same treatment
     checks = _by_id(evaluate_creative(scenes=scenes))
     assert checks["C5"]["status"] == "flag"
     assert checks["C5"]["evidence"]["max_run"] == 3
@@ -201,6 +202,36 @@ def test_C5_three_consecutive_same_treatment_flags():
 def test_C5_alternating_treatments_pass():
     checks = _by_id(evaluate_creative(scenes=_good_scenes()))
     assert checks["C5"]["status"] == "pass"
+
+
+def test_C5_distinct_stock_clips_are_distinct_treatments():
+    """Issue #175: ten different stock clips are visual variety, not
+    one treatment repeated."""
+    scenes = _good_scenes()
+    for n, s in enumerate(scenes):
+        s["asset_source"] = "stock"
+        s["asset_ref"] = f"https://videos.pexels.com/clip-{n}.mp4"
+    checks = _by_id(evaluate_creative(scenes=scenes))
+    assert checks["C5"]["status"] == "pass"
+
+
+def test_C5_same_stock_clip_repeated_flags():
+    scenes = _good_scenes()
+    for s in scenes:
+        s["asset_source"] = "stock"
+        s["asset_ref"] = "https://videos.pexels.com/same.mp4"
+    checks = _by_id(evaluate_creative(scenes=scenes))
+    assert checks["C5"]["status"] == "flag"
+    assert checks["C5"]["evidence"]["max_run"] == 3
+
+
+def test_C5_motion_plates_share_one_treatment():
+    scenes = _good_scenes()
+    for n, s in enumerate(scenes):
+        s["asset_source"] = "motion-plate"
+        s["asset_ref"] = f"plate-{n}"
+    checks = _by_id(evaluate_creative(scenes=scenes))
+    assert checks["C5"]["status"] == "flag"
 
 
 # ── C6 audio quality ────────────────────────────────────────────────────────
